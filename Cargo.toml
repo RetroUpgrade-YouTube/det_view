@@ -1,6 +1,6 @@
 [package]
 name = "det_view"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2021"
 
 [[bin]]
@@ -10,6 +10,12 @@ path = "src/main.rs"
 [[bin]]
 name = "det_view-gui"
 path = "src/gui.rs"
+
+[patch.crates-io]
+# local copy of egui-wgpu with one change: when no hardware adapter exists, retry with
+# force_fallback_adapter so Windows' software D3D12 device (WARP) can be used. Without
+# this the window cannot start on GPU-less machines at all.
+egui-wgpu = { path = "vendor/egui-wgpu" }
 
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "bmp", "tiff", "webp", "ico", "tga"] }

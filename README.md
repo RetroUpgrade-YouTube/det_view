@@ -57,11 +57,17 @@ C++ redistributable — that matters on a clean Windows install.
 
 ### If no window appears
 
-Windows Sandbox, virtual machines without a GPU and Remote Desktop sessions expose
-no DirectX 12 device and only OpenGL 1.1, so the window cannot start there. Use the
-**software-renderer download** instead: it ships a software OpenGL (Mesa llvmpipe)
-beside the exe, which DET_VIEW picks up automatically — no flags, nothing to
-configure. The command line tool works on every machine either way.
+Windows Sandbox, virtual machines without 3D acceleration and Remote Desktop
+sessions expose no hardware DirectX adapter and only OpenGL 1.1. DET_VIEW handles
+this by retrying with Windows' built-in software DirectX device (WARP) when no
+hardware adapter exists — no extra files, no flags, and the console says when it
+happened.
+
+If that is still not enough, there is a **software-renderer download** that ships a
+software OpenGL (Mesa llvmpipe) beside the exe, which is picked up automatically.
+It is larger and slower; try the normal download first. `--glow`, `--wgpu` and
+`--verbose` force a backend or show which one was chosen. The command line tool
+works on every machine either way.
 
 ## Command line
 
@@ -114,6 +120,6 @@ modules named above are the ones to review.
 
 ## Status
 
-Version 1.0.1. Known gaps: no printing, no TWAIN/camera import, no image database,
+Version 1.0.2. Known gaps: no printing, no TWAIN/camera import, no image database,
 no Recycle Bin delete, and RAW paused on dcraw or the embedded preview if rawler
 does not know a particular camera.

@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.0.2 - 2026-11-30
+
+### Fixed
+- **Black window / no window on machines without a GPU** (Windows Sandbox, VirtualBox
+  and other VMs without 3D acceleration, RDP sessions). DET_VIEW now retries adapter
+  selection with Windows' own software DirectX 12 device (WARP) when no hardware
+  adapter exists. This needs no extra files, so the download stays small — the 33 MB
+  software-OpenGL build is no longer the only way to run on such a machine.
+- The console now says when the software device was selected, so a slow session is
+  explained rather than mysterious.
+
+### Changed
+- Removed a leftover debug line that printed levels parameters at startup.
+
 ## 1.0.1 - 2026-11-30
 
 ### Fixed
