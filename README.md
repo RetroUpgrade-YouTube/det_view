@@ -93,13 +93,16 @@ is not bundled, it is only used if you already have it.
 
 ## Provenance
 
-The decoders, the thumbnail cache, the EXIF rotation and the file operations are
-written from published format specifications. A few of the older modules began as
-studies of how the original behaved — the rename template engine, the contact sheet
-layout, the HTML gallery and `descript.ion` handling. Those are being reimplemented
-from their public descriptions before this repository is published, so that nothing
-here is a derivative of another program's code. Until that is complete, treat this
-repository as not yet released.
+All of the code here is original Rust. The decoders, the thumbnail cache, the EXIF
+rotation and the file operations are written from published format specifications.
+
+Some behaviour was studied against the original program in order to match its
+results — how the rename template expands `#` runs and `*`, how a contact sheet is
+laid out, how `descript.ion` is parsed. Those modules reproduce observed behaviour;
+no source code from any commercial product is included or was copied.
+
+If you need a repository with no connection to that analysis at all, the four
+modules named above are the ones to review.
 
 ## Status
 
