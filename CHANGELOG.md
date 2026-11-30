@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.3 - 2026-11-30
+
+### Fixed
+- **Still-black window in VMs.** 1.0.2 fell back to WARP correctly, but only after a
+  hardware adapter failed; on VMware/VirtualBox the lists include a virtual OpenGL
+  adapter, so wgpu picked *that* and drew a black window. wgpu is now restricted to
+  DirectX 12 / Vulkan / Metal, so the virtual GL adapter can never be chosen and the
+  software DirectX device (WARP) is used instead.
+
 ## 1.0.2 - 2026-11-30
 
 ### Fixed

@@ -1837,6 +1837,17 @@ fn show_error_dialog(title: &str, body: &str) {
 fn run_with(renderer: eframe::Renderer, vb: egui::ViewportBuilder) -> eframe::Result<()> {
     let mut opts = eframe::NativeOptions { viewport: vb, ..Default::default() };
     opts.renderer = renderer;
+    if matches!(renderer, eframe::Renderer::Wgpu) {
+        // egui-wgpu defaults to PRIMARY | GL. On a machine with no GPU that makes it pick
+        // some virtual OpenGL adapter (VMware/VirtualBox SVGA), which produces a black
+        // window instead of failing. Restrict it to real graphics APIs so the WARP retry
+        // in vendor/egui-wgpu takes over and Microsoft's software rasteriser is used.
+        let mut cfg = eframe::egui_wgpu::WgpuConfiguration::default();
+        cfg.supported_backends = eframe::wgpu::Backends::DX12
+            | eframe::wgpu::Backends::VULKAN
+            | eframe::wgpu::Backends::METAL;
+        opts.wgpu_options = cfg;
+    }
     eframe::run_native("DET_VIEW", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
 }
 
