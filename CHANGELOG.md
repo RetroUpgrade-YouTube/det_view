@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.0.1 - 2026-11-30
+
+### Fixed
+- **No window on machines without a GPU.** Windows Sandbox, virtual machines and
+  Remote Desktop sessions expose no DirectX 12 adapter and only OpenGL 1.1, so the
+  app could not start at all. A software OpenGL (Mesa llvmpipe) placed next to the
+  executable is now detected and used automatically, and a separate
+  software-renderer download ships with it.
+- Startup failures now explain themselves: instead of exiting silently, DET_VIEW
+  reports both backend errors, names the likely environment and points at the
+  software-renderer download. The CLI keeps working anywhere.
+
+### Changed
+- README states precisely what was studied against the original application rather
+  than claiming an unqualified clean-room history.
+
 ## 1.0.0 - 2026-11-30
 
 First public release.

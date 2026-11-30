@@ -114,6 +114,6 @@ modules named above are the ones to review.
 
 ## Status
 
-Version 1.0.0. Known gaps: no printing, no TWAIN/camera import, no image database,
+Version 1.0.1. Known gaps: no printing, no TWAIN/camera import, no image database,
 no Recycle Bin delete, and RAW paused on dcraw or the embedded preview if rawler
 does not know a particular camera.

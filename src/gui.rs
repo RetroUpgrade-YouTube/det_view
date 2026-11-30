@@ -239,7 +239,6 @@ impl App {
             });
         }
         app.lv_pending = app.lv != levels::Params::default();
-        eprintln!("startup lv = {:?} pending={}", app.lv, app.lv_pending);
 
         app.scan(root);
         if let Some(f) = open_file {
@@ -1815,23 +1814,85 @@ fn app_icon() -> Option<egui::IconData> {
     Some(egui::IconData { rgba: img.into_raw(), width: w, height: h })
 }
 
+/// A message box for people who started the app by double-clicking: a console
+/// message would be invisible when the process exits immediately.
+#[cfg(windows)]
+fn show_error_dialog(title: &str, body: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+    let t = wide(title);
+    let b = wide(body);
+    unsafe {
+        MessageBoxW(std::ptr::null_mut(), b.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR);
+    }
+}
+
+#[cfg(not(windows))]
+fn show_error_dialog(title: &str, body: &str) {
+    eprintln!("{title}: {body}");
+}
+
+fn run_with(renderer: eframe::Renderer, vb: egui::ViewportBuilder) -> eframe::Result<()> {
+    let mut opts = eframe::NativeOptions { viewport: vb, ..Default::default() };
+    opts.renderer = renderer;
+    eframe::run_native("DET_VIEW", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+/// A Mesa-style software OpenGL placed next to the exe should win over DirectX:
+/// machines without a GPU (Windows Sandbox, plain VMs, RDP) have no adapter at all.
+fn software_gl_beside_exe() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("opengl32.dll")))
+        .map(|p| p.is_file())
+        .unwrap_or(false)
+}
+
 fn main() -> eframe::Result<()> {
     let mut vb = egui::ViewportBuilder::default().with_inner_size([1280.0, 860.0]);
     if let Some(ic) = app_icon() {
         vb = vb.with_icon(Arc::new(ic)); // our logo on the window (egui 0.29: with_icon takes Arc<IconData>)
     }
-    // wgpu first: it reaches DirectX 12 and the Windows software adapter, so the app
-    // also starts in RDP sessions and sandboxes where OpenGL is capped at 1.1.
-    // glow stays as the fallback for machines where wgpu has no adapter at all.
-    let mut opts = eframe::NativeOptions { viewport: vb.clone(), ..Default::default() };
-    opts.renderer = eframe::Renderer::Wgpu;
-    match eframe::run_native("DET_VIEW", opts, Box::new(|cc| Ok(Box::new(App::new(cc))))) {
+    let want_wgpu = std::env::args().any(|a| a == "--wgpu");
+    let force_glow = std::env::args().any(|a| a == "--glow");
+    let prefer_glow = !want_wgpu && (force_glow || software_gl_beside_exe());
+    if std::env::args().any(|a| a == "--verbose") {
+        eprintln!(
+            "det_view {} - preferring {}, software OpenGL beside exe: {}",
+            env!("CARGO_PKG_VERSION"),
+            if prefer_glow { "OpenGL" } else { "DirectX (wgpu)" },
+            software_gl_beside_exe()
+        );
+    }
+
+    let first = if prefer_glow { eframe::Renderer::Glow } else { eframe::Renderer::Wgpu };
+    let second = if prefer_glow { eframe::Renderer::Wgpu } else { eframe::Renderer::Glow };
+    match run_with(first, vb.clone()) {
         Ok(()) => Ok(()),
         Err(e) => {
-            eprintln!("wgpu backend unavailable ({e}), retrying with OpenGL");
-            let mut fallback = eframe::NativeOptions { viewport: vb, ..Default::default() };
-            fallback.renderer = eframe::Renderer::Glow;
-            eframe::run_native("DET_VIEW", fallback, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+            eprintln!("{:?} backend unavailable ({e}), retrying with {:?}", first, second);
+            match run_with(second, vb) {
+                Ok(()) => Ok(()),
+                Err(e2) => {
+                    // No GPU and no usable OpenGL: Windows Sandbox, a plain VM or an RDP
+                    // session. Say so instead of vanishing silently.
+                    let msg = format!(
+                        "DET_VIEW could not start on this machine.\n\n\
+                         No usable graphics device was found:\n  - first choice: {e}\n  - fallback: {e2}\n\n\
+                         This happens in Windows Sandbox, virtual machines without a GPU, and\
+                         RDP sessions.\n\n\
+                         The command line tool still works here:\n  det_view.exe --help\n\n\
+                         To run the window on such a machine, use the keyboard-friendly\
+                         software-renderer download, which ships a software OpenGL beside\
+                         the exe, or place a Mesa opengl32.dll in this folder."
+                    );
+                    eprintln!("{msg}");
+                    show_error_dialog("DET_VIEW - no graphics device", &msg);
+                    Ok(())
+                }
+            }
         }
     }
 }
