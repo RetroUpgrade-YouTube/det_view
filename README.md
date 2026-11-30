@@ -55,6 +55,14 @@ to the registry unless you ask for file associations.
 The binaries are built with a statically linked C runtime, so they need no Visual
 C++ redistributable — that matters on a clean Windows install.
 
+### If no window appears
+
+Windows Sandbox, virtual machines without a GPU and Remote Desktop sessions expose
+no DirectX 12 device and only OpenGL 1.1, so the window cannot start there. Use the
+**software-renderer download** instead: it ships a software OpenGL (Mesa llvmpipe)
+beside the exe, which DET_VIEW picks up automatically — no flags, nothing to
+configure. The command line tool works on every machine either way.
+
 ## Command line
 
 ```
