@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.0.5 - 2026-11-30
+
+### Fixed
+- **Captions under thumbnails were unreadable in the light theme** — dark grey text on
+  a dark tile. Captions now contrast with the tile itself, with the file size line
+  brightest since it is read first.
+- **Black tiles in the light theme** looked blocky; tiles now follow the theme (light
+  grey in light, near-black in dark) with a matching selection colour.
+- **Scroll bar now sits at the window edge** like a normal Windows application, instead
+  of floating inside the panel.
+
+### Added
+- **Third theme: "grey"** — a Photoshop-style mid grey, easier on the eye than
+  near-black or white when judging photographs. Selectable in the toolbar and the View
+  menu; `--theme dark|light|grey|auto` pins it at startup.
+- **Lightbox rebuilt as a photo arranger**: thumbnails in rows and columns, each showing
+  its position, filename and the name it will get, with Remove selected / OK / Cancel /
+  Help. It reorders the **current selection** rather than the whole folder.
+- **Double-click opens full screen** directly - no second key press to reach it.
+- **Mouse wheel walks through images** in view and full-screen mode.
+- **Thumbnails 33% larger by default** (150 px) and the size slider now goes to 384 px,
+  for 4K screens. Ctrl+wheel resizes them as in other Windows apps.
+- **ESC closes any dialog** - options, rename, the arranger - not only the viewer.
+
 ## 1.0.4 - 2026-11-30
 
 ### Fixed

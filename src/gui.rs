@@ -75,6 +75,7 @@ struct App {
     purge_on_exit: bool,
     lv: levels::Params,
     lb_open: bool,
+    lb_sel: std::collections::BTreeSet<usize>,
     lb_template: String,
     lb_order: Vec<String>,
     ok_pending: bool,
@@ -138,7 +139,7 @@ impl App {
             preview_dims: (1, 1),
             preview_failed: false,
             loading: 0,
-            thumb_px: 112.0,
+            thumb_px: 150.0, // 33% larger: 4K screens need it (Detlef)
             cache: cache::Cache::new(!no_cache),
             hits: 0,
             misses: 0,
@@ -153,6 +154,7 @@ impl App {
             lv: levels::Params::default(),
             lb_open: std::env::var("DET_VIEW_LIGHTBOX").or_else(|_| std::env::var("ACDVIEW_LIGHTBOX")).is_ok(), // test hook (ours)
             lb_template: lightbox::DEFAULT_TEMPLATE.to_string(),
+            lb_sel: std::collections::BTreeSet::new(),
             lb_order: Vec::new(),
             ok_pending: false,
             theme_mode: 0,
@@ -210,6 +212,20 @@ impl App {
                 if a == "--zoom" {
                     if let Some(v) = it.next() {
                         app.pv_zoom = v.parse().unwrap_or(1.0);
+                    }
+                }
+            }
+        }
+        // --theme dark|light|grey|auto for screenshots and for people who want to pin it
+        {
+            let mut it = std::env::args();
+            while let Some(a) = it.next() {
+                if a == "--theme" {
+                    match it.next().unwrap_or_default().as_str() {
+                        "dark" => { app.theme_mode = 1; }
+                        "light" => { app.theme_mode = 2; }
+                        "grey" | "gray" => { app.theme_mode = 3; }
+                        _ => { app.theme_mode = 0; }
                     }
                 }
             }
@@ -779,7 +795,12 @@ impl App {
             Act::Options => self.show_options = true,
             Act::Sheet => self.do_sheet(),
             Act::Gallery => self.do_gallery(),
-            Act::Lightbox => self.lb_open = true,
+            Act::Lightbox => {
+                // start from the current selection each time it is opened
+                self.lb_order.clear();
+                self.lb_sel.clear();
+                self.lb_open = true;
+            }
             Act::Levels => {
                 self.status = "levels: use the sliders in the right panel".into();
             }
@@ -946,7 +967,7 @@ impl App {
                     }
                     _ => {
                         ui.horizontal(|ui| {
-                            for (lbl, mode) in [("auto", 0u8), ("dark", 1), ("light", 2)] {
+                            for (lbl, mode) in [("auto", 0u8), ("dark", 1), ("light", 2), ("grey", 3)] {
                                 ui.selectable_value(&mut self.theme_mode, mode, lbl);
                             }
                         });
@@ -1131,6 +1152,17 @@ impl eframe::App for App {
             ctx.set_visuals(match self.theme_mode {
                 1 => egui::Visuals::dark(),
                 2 => egui::Visuals::light(),
+                3 => {
+                    // Photoshop-ish mid grey: easier on the eye for judging photos
+                    // than either near-black or white
+                    let mut v = egui::Visuals::dark();
+                    v.panel_fill = egui::Color32::from_rgb(62, 64, 66);
+                    v.window_fill = egui::Color32::from_rgb(54, 56, 58);
+                    v.extreme_bg_color = egui::Color32::from_rgb(44, 46, 48);
+                    v.faint_bg_color = egui::Color32::from_rgb(72, 74, 76);
+                    v.widgets.inactive.bg_fill = egui::Color32::from_rgb(78, 80, 82);
+                    v
+                }
                 _ => {
                     if sys_dark {
                         egui::Visuals::dark()
@@ -1214,7 +1246,11 @@ impl eframe::App for App {
         // thumbnails below to reorder the images." / "Then press OK to rename ..." / Cancel closes).
         // Row splice uses lightbox::move_item (tested); previews use the tested engine port; GUI base 1 OURS.
         if self.lb_open && self.lb_order.is_empty() {
-            self.lb_order = self.action_files().iter().map(|p| p.file_name().unwrap_or_default().to_string_lossy().to_string()).collect();
+            // reorder the SELECTED images; only fall back to the whole folder when
+            // there is nothing selected (Detlef: "needs to respect a selection")
+            let sel = self.sel_paths();
+            let files = if sel.len() > 1 { sel } else { self.action_files() };
+            self.lb_order = files.iter().map(|p| p.file_name().unwrap_or_default().to_string_lossy().to_string()).collect();
         }
         if self.lb_open {
             let mut moves: Vec<(usize, usize)> = Vec::new();
@@ -1223,32 +1259,92 @@ impl eframe::App for App {
             let mut open = true;
             let mut ok_click = false;
             let mut close_now = false;
-            egui::Window::new("lightbox").open(&mut open).default_pos([140.0, 60.0]).show(ctx, |ui| {
+            let mut remove_sel = false;
+            egui::Window::new("Lightbox Photo Arranger").open(&mut open)
+                .default_pos([120.0, 60.0]).default_size([880.0, 660.0]).resizable(true).show(ctx, |ui| {
+                ui.label("Drag and drop the thumbnails to reorder them, then press OK to rename the images to the new order.");
                 ui.horizontal(|ui| { ui.label("template:"); ui.text_edit_singleline(&mut tmpl); });
-                ui.label("# = position number (width = run length), * = original name, \\ escapes; drag a row onto another to reorder");
-                for (i, (name, tex)) in rows.iter().enumerate() {
-                    let (_rect, resp) = ui.allocate_exact_size(egui::vec2(360.0, 52.0), egui::Sense::drag());
-                    let painter = ui.painter();
-                    if let Some(t) = tex {
-                        let ir = egui::Rect::from_min_size(_rect.min, egui::vec2(48.0, 48.0));
-                        painter.image(t.id(), ir, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+                ui.label(egui::RichText::new("# = position number (run width = zero padding), * = original name, \\ escapes").weak());
+                ui.separator();
+                let sel_bg = ui.visuals().selection.bg_fill;
+                let text_col = ui.visuals().text_color();
+                let weak_col = ui.visuals().weak_text_color();
+                let cell_w = 118.0;
+                let cell_h = 142.0;
+                let cols = ((ui.available_width() / cell_w).floor() as usize).max(1);
+                egui::ScrollArea::vertical().max_height(ui.available_height() - 56.0).show(ui, |ui| {
+                    for (row_i, chunk) in rows.chunks(cols).enumerate() {
+                        ui.horizontal(|ui| {
+                            for (col_i, (name, tex)) in chunk.iter().enumerate() {
+                                let i = row_i * cols + col_i;
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    egui::vec2(cell_w, cell_h), egui::Sense::click_and_drag());
+                                let selected = self.lb_sel.contains(&i);
+                                let dropping = resp.dnd_hover_payload::<usize>().is_some();
+                                let bg = if dropping {
+                                    sel_bg
+                                } else if selected {
+                                    sel_bg.gamma_multiply(0.55)
+                                } else {
+                                    ui.visuals().faint_bg_color
+                                };
+                                ui.painter().rect_filled(rect, 4.0, bg);
+                                if let Some(t) = tex {
+                                    let inner = egui::Rect::from_min_size(
+                                        rect.min + egui::vec2(9.0, 9.0),
+                                        egui::vec2(cell_w - 18.0, cell_h - 46.0));
+                                    ui.painter().image(t.id(), inner,
+                                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                        egui::Color32::WHITE);
+                                }
+                                let mut label = format!("{}. {}", i + 1, name);
+                                if label.chars().count() > 18 {
+                                    label = label.chars().take(16).collect::<String>() + "..";
+                                }
+                                ui.painter().text(egui::pos2(rect.center().x, rect.bottom() - 28.0),
+                                    egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(10.5),
+                                    if dropping { egui::Color32::WHITE } else { text_col });
+                                let mut pl = lightbox::apply_template(name, &tmpl, i, 1);
+                                if pl.chars().count() > 18 {
+                                    pl = pl.chars().take(16).collect::<String>() + "..";
+                                }
+                                ui.painter().text(egui::pos2(rect.center().x, rect.bottom() - 12.0),
+                                    egui::Align2::CENTER_CENTER, format!("-> {}", pl),
+                                    egui::FontId::proportional(10.0),
+                                    if dropping { egui::Color32::WHITE } else { weak_col });
+                                if resp.clicked() {
+                                    if selected { self.lb_sel.remove(&i); } else { self.lb_sel.insert(i); }
+                                }
+                                resp.dnd_set_drag_payload(i);
+                                if let Some(pl_i) = resp.dnd_hover_payload::<usize>() {
+                                    if ui.input(|ii| ii.pointer.primary_released()) { moves.push((*pl_i, i)); }
+                                }
+                            }
+                        });
                     }
-                    let preview = lightbox::apply_template(name, &tmpl, i, 1); // GUI default base 1 (ours)
-                    painter.text(_rect.min + egui::vec2(56.0, 6.0), egui::Align2::LEFT_TOP, format!("{} {} -> {}", i + 1, name, preview), egui::FontId::default(), egui::Color32::WHITE);
-                    resp.dnd_set_drag_payload(i); // rows are both drag sources and drop targets (Sense::drag)
-                    if let Some(p) = resp.dnd_hover_payload::<usize>() {
-                        if ui.input(|ii| ii.pointer.primary_released()) { moves.push((*p, i)); }
-                    }
-                }
+                });
                 ui.separator();
                 ui.horizontal(|ui| {
+                    if ui.button("Remove selected").clicked() { remove_sel = true; }
                     if ui.button("OK - rename").clicked() { ok_click = true; }
-                    if ui.button("cancel").clicked() { close_now = true; }
+                    if ui.button("Cancel").clicked() { close_now = true; }
+                    if ui.button("Help").clicked() {
+                        self.status = "Lightbox: drag a thumbnail onto another to reorder, click to mark it, Remove takes it out of the rename list. # is the running number (the run width sets zero padding), * is the original name.".into();
+                    }
                 });
             });
             self.lb_open = if close_now { false } else { open }; // cancel closes without renaming (plugin surface)
             for (f, t) in &moves { lightbox::move_item(&mut self.lb_order, *f, *t); }
             self.lb_template = tmpl;
+            if remove_sel {
+                let mut idx: Vec<usize> = self.lb_sel.iter().copied().collect();
+                idx.sort_unstable();
+                for i in idx.into_iter().rev() {
+                    if i < self.lb_order.len() { self.lb_order.remove(i); }
+                }
+                self.lb_sel.clear();
+                self.status = "lightbox: removed from the rename list".into();
+            }
             if ok_click {
                 let plan_rows = lightbox::plan(&self.lb_order, &self.lb_template, 1);
                 let empties: Vec<&String> = plan_rows.iter().filter(|r| r.1.is_empty()).map(|r| &r.0).collect();
@@ -1289,7 +1385,17 @@ impl eframe::App for App {
             self.last_advance = Instant::now();
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.view_mode = false;
+            // every dialog must close on ESC - the lightbox did not (Detlef)
+            if self.dlg.is_some() {
+                self.dlg = None;
+            } else if self.lb_open {
+                self.lb_open = false;
+            } else if self.show_options {
+                self.show_options = false;
+            } else {
+                self.view_mode = false;
+                self.full_screen = false;
+            }
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Enter)) && self.selected.is_some() {
             self.view_mode = true;
@@ -1369,6 +1475,21 @@ impl eframe::App for App {
                     });
                 });
                 egui::CentralPanel::default().show(ctx, |ui| {
+                    // Mouse wheel steps through images in view/full-screen mode: the
+                    // fastest way to cull, and it does not fight a zoomed image because
+                    // view mode shows either fit or 1:1, not a pan.
+                    {
+                        let dy = ui.input(|i| i.raw_scroll_delta.y);
+                        if dy.abs() > 0.0 {
+                            let dir = if dy < 0.0 { 1 } else { -1 };
+                            ui.input_mut(|i| {
+                                i.raw_scroll_delta = egui::Vec2::ZERO;
+                                i.smooth_scroll_delta = egui::Vec2::ZERO;
+                            });
+                            self.step(dir);
+                            self.last_advance = Instant::now();
+                        }
+                    }
                     if self.full_screen {
                         // full screen: black canvas, image fitted to the screen
                         ui.painter().rect_filled(ui.max_rect(), 0.0, egui::Color32::BLACK);
@@ -1441,9 +1562,9 @@ impl eframe::App for App {
                 }
                 ui.separator();
                 ui.label("size");
-                ui.add(egui::Slider::new(&mut self.thumb_px, 64.0..=256.0).show_value(false));
+                ui.add(egui::Slider::new(&mut self.thumb_px, 64.0..=384.0).show_value(false));
                 ui.separator();
-                for (label, mode) in [("auto", 0u8), ("dark", 1), ("light", 2)] {
+                for (label, mode) in [("auto", 0u8), ("dark", 1), ("light", 2), ("grey", 3)] {
                     if ui.selectable_label(self.theme_mode == mode, label).clicked() {
                         self.theme_mode = mode;
                     }
@@ -1486,6 +1607,8 @@ impl eframe::App for App {
                     self.do_gallery();
                 }
                 if ui.button("lightbox").clicked() {
+                    self.lb_order.clear();
+                    self.lb_sel.clear();
                     self.lb_open = true;
                 }
                 if !self.status.is_empty() {
@@ -1651,7 +1774,11 @@ impl eframe::App for App {
         self.show_dialogs(ctx);
 
         let mut ctx_act: Option<Act> = None;
-        egui::CentralPanel::default().show(ctx, |ui| {
+        // No right margin: the scroll bar then sits at the window edge like a normal
+        // Windows app, instead of floating inside the panel (Detlef, wishlist).
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().inner_margin(egui::Margin { left: 6.0, right: 0.0, top: 6.0, bottom: 0.0 }))
+            .show(ctx, |ui| {
             if self.thumbs.is_empty() {
                 ui.centered_and_justified(|ui| {
                     ui.label(egui::RichText::new(format!(
@@ -1665,7 +1792,7 @@ impl eframe::App for App {
             if ui.rect_contains_pointer(ui.max_rect()) && ui.input(|i| i.modifiers.command) {
                 let dy = ui.input(|i| i.raw_scroll_delta.y);
                 if dy != 0.0 {
-                    self.thumb_px = (self.thumb_px * (1.0 + dy * 0.002)).clamp(48.0, 512.0);
+                    self.thumb_px = (self.thumb_px * (1.0 + dy * 0.002)).clamp(48.0, 384.0);
                     ui.input_mut(|i| {
                         i.raw_scroll_delta = egui::Vec2::ZERO;
                         i.smooth_scroll_delta = egui::Vec2::ZERO;
@@ -1685,10 +1812,16 @@ impl eframe::App for App {
                         }
                         // uniform cells keep the rows aligned regardless of aspect ratio
                         let (rect, resp) = ui.allocate_exact_size(egui::vec2(cell, cell), egui::Sense::click());
+                        // tiles follow the theme: black blocks look heavy in the light
+                        // theme, so light theme gets light grey tiles (see README wishlist)
+                        let dark_tiles = self.theme_mode != 2;
                         let bg = if is_sel_now(i, &self.sel_set, self.selected) {
-                            egui::Color32::from_rgb(38, 52, 74)
-                        } else {
+                            if dark_tiles { egui::Color32::from_rgb(38, 52, 74) }
+                            else { egui::Color32::from_rgb(205, 220, 240) }
+                        } else if dark_tiles {
                             egui::Color32::from_gray(36)
+                        } else {
+                            egui::Color32::from_gray(228)
                         };
                         ui.painter().rect_filled(rect, 3.0, bg);
                         match &t.tex {
@@ -1722,23 +1855,29 @@ impl eframe::App for App {
                             }
                         }
                         if self.show_labels && t.tex.is_some() {
-                            // three lines under the image: size, dimensions, filename.
-                            // clipped to the cell so a long name cannot spill into its neighbour.
+                            // Three lines under the image: size, dimensions, filename.
+                            // Colours contrast with the TILE, not the window theme - dark
+                            // text on a dark tile was unreadable (Detlef, wishlist).
                             let clipped = ui.painter().with_clip_rect(rect);
+                            let (c_size, c_dims, c_name) = if dark_tiles {
+                                (egui::Color32::from_gray(225), egui::Color32::from_gray(170), egui::Color32::from_gray(198))
+                            } else {
+                                (egui::Color32::from_gray(35), egui::Color32::from_gray(95), egui::Color32::from_gray(65))
+                            };
                             let kb = if t.bytes >= 1024 { t.bytes / 1024 } else { 1 };
                             clipped.text(
                                 egui::pos2(rect.center().x, rect.bottom() - 30.0),
                                 egui::Align2::CENTER_CENTER,
                                 format!("{} KB", kb),
-                                egui::FontId::proportional(10.0),
-                                ui.visuals().text_color(),
+                                egui::FontId::proportional(10.5),
+                                c_size,
                             );
                             clipped.text(
                                 egui::pos2(rect.center().x, rect.bottom() - 19.0),
                                 egui::Align2::CENTER_CENTER,
                                 format!("{}x{}", t.dims.0, t.dims.1),
                                 egui::FontId::proportional(10.0),
-                                ui.visuals().weak_text_color(),
+                                c_dims,
                             );
                             let mut nm = t.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                             let max_chars = ((rect.width() / 6.2) as usize).max(8);
@@ -1750,7 +1889,7 @@ impl eframe::App for App {
                                 egui::Align2::CENTER_CENTER,
                                 nm,
                                 egui::FontId::proportional(9.5),
-                                ui.visuals().weak_text_color(),
+                                c_name,
                             );
                         }
                         let is_sel = self.sel_set.contains(&i)
@@ -1782,8 +1921,11 @@ impl eframe::App for App {
                             self.selected = Some(i);
                         }
                         if resp.double_clicked() {
+                            // "no extra clicks": double-click lands in full screen, the way
+                            // the original did - F11 is an alternative, not a requirement
                             self.selected = Some(i);
                             self.view_mode = true;
+                            self.full_screen = true;
                         }
                         // right-click menu, mirroring the original's file context menu
                         resp.context_menu(|ui| {
