@@ -1,0 +1,15 @@
+# build output
+/target/
+**/*.rs.bk
+*.pdb
+*.ilk
+
+# release artefacts (published, not committed)
+*.zip
+/dist/
+/release/
+
+# local scratch
+/scratch/
+/test-output/
+*.log

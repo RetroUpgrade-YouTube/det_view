@@ -1,0 +1,6 @@
+# Ship binaries that run on a machine with nothing installed.
+# Without this the MSVC toolchain links the C runtime dynamically, so the exe
+# needs VCRUNTIME140.dll from the Visual C++ redistributable - which a clean
+# Windows install does not have (found by a tester, not by us).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

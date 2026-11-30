@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DET_VIEW — a fast image browser for photographers</title>
+<meta name="description" content="A fast 64-bit image browser and viewer for Windows. Folder tree, thumbnail grid, full-screen review, lossless JPEG rotation and RAW support. Free and open source.">
+<style>
+  :root {
+    --bg: #14161a;
+    --panel: #1c1f26;
+    --line: #2b2f39;
+    --fg: #e8eaee;
+    --muted: #9aa3b2;
+    --accent: #5a96f0;
+    --accent-dim: #2f5aa8;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font: 16px/1.65 -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .wrap { max-width: 1060px; margin: 0 auto; padding: 0 24px; }
+
+  header { padding: 72px 0 40px; }
+  h1 { font-size: 52px; line-height: 1.05; margin: 0 0 14px; letter-spacing: -1.5px; }
+  .tag { font-size: 20px; color: var(--muted); max-width: 640px; margin: 0 0 28px; }
+  .badges { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 30px; }
+  .badge {
+    font-size: 13px; color: var(--muted); border: 1px solid var(--line);
+    border-radius: 999px; padding: 5px 12px; background: var(--panel);
+  }
+  .cta { display: flex; gap: 14px; flex-wrap: wrap; align-items: center; }
+  .btn {
+    display: inline-block; padding: 13px 24px; border-radius: 8px;
+    font-weight: 600; font-size: 16px; border: 1px solid transparent;
+  }
+  .btn-primary { background: var(--accent); color: #06101f; }
+  .btn-primary:hover { background: #7aabf5; text-decoration: none; }
+  .btn-ghost { border-color: var(--line); color: var(--fg); background: var(--panel); }
+  .btn-ghost:hover { border-color: var(--muted); text-decoration: none; }
+
+  .shot { margin: 40px 0 0; }
+  .shot img { width: 100%; border-radius: 10px; border: 1px solid var(--line); display: block; }
+  .cap { color: var(--muted); font-size: 13px; text-align: center; margin-top: 10px; }
+
+  section { padding: 56px 0; border-top: 1px solid var(--line); }
+  h2 { font-size: 28px; margin: 0 0 8px; letter-spacing: -0.5px; }
+  .lead { color: var(--muted); margin: 0 0 30px; max-width: 720px; }
+
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 18px; }
+  .card {
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 10px; padding: 20px;
+  }
+  .card h3 { margin: 0 0 8px; font-size: 16px; }
+  .card p { margin: 0; color: var(--muted); font-size: 14.5px; }
+
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 26px; align-items: start; }
+  @media (max-width: 780px) { .two { grid-template-columns: 1fr; } h1 { font-size: 38px; } }
+
+  pre {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+    padding: 18px; overflow-x: auto; font-size: 14px; line-height: 1.6;
+  }
+  code { font-family: "Cascadia Mono", Consolas, "SF Mono", Menlo, monospace; }
+  pre code { color: #cfd6e4; }
+
+  .stat { display: flex; gap: 34px; flex-wrap: wrap; margin: 8px 0 0; }
+  .stat div { min-width: 130px; }
+  .stat b { display: block; font-size: 30px; letter-spacing: -1px; }
+  .stat span { color: var(--muted); font-size: 13.5px; }
+
+  footer { padding: 40px 0 60px; color: var(--muted); font-size: 14px; border-top: 1px solid var(--line); }
+  ul.plain { margin: 0; padding-left: 20px; color: var(--muted); }
+  ul.plain li { margin-bottom: 6px; }
+</style>
+</head>
+<body>
+
+<div class="wrap">
+
+  <header>
+    <h1>DET_VIEW</h1>
+    <p class="tag">A fast image browser for photographers. Folder tree, thumbnail grid,
+      quick full-screen review — the culling workflow that never needed replacing,
+      rebuilt for current machines.</p>
+    <div class="badges">
+      <span class="badge">Windows x64</span>
+      <span class="badge">No installer</span>
+      <span class="badge">No runtime needed</span>
+      <span class="badge">RAW support</span>
+      <span class="badge">MIT licence</span>
+    </div>
+    <div class="cta">
+      <a class="btn btn-primary" href="https://github.com/RetroUpgrade-YouTube/det_view/releases/latest">Download for Windows</a>
+      <a class="btn btn-ghost" href="https://github.com/RetroUpgrade-YouTube/det_view">Source on GitHub</a>
+    </div>
+  </header>
+
+  <div class="shot">
+    <img src="img/browser.png" alt="DET_VIEW browser window with folders, thumbnails and preview">
+    <div class="cap">Browser: folders on the left, thumbnails in the middle, preview and adjustments on the right.</div>
+  </div>
+
+  <section>
+    <h2>Built for going through a lot of photos</h2>
+    <p class="lead">Sifting 200 frames from a shoot should be a matter of looking and
+      pressing an arrow key. Everything here exists to keep that loop fast.</p>
+    <div class="stat">
+      <div><b>1,975</b><span>images / second decoded (24 cores)</span></div>
+      <div><b>8.0×</b><span>faster than single-threaded</span></div>
+      <div><b>1.2 s</b><span>to open 150 images, second visit</span></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Gallery mode</h2>
+    <p class="lead">Hide both side panes and the whole window becomes thumbnails, with
+      size, dimensions and filename under each one. This is the layout for culling a
+      shoot.</p>
+    <div class="shot">
+      <img src="img/gallery.png" alt="Gallery mode: full-width thumbnail grid with size, dimensions and filename">
+      <div class="cap">Gallery mode. Ctrl+click and Shift+click select, then rotate or rename the whole selection at once.</div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Full screen review</h2>
+    <p class="lead">Double-click any image. It fills the screen on a black canvas —
+      arrow keys to move, Esc to come back, Ctrl+C to copy a keeper without leaving.</p>
+    <div class="shot">
+      <img src="img/fullscreen.png" alt="Full screen image review">
+      <div class="cap">Full screen, scaled to the monitor.</div>
+    </div>
+  </section>
+
+  <section>
+    <h2>What is in the box</h2>
+    <div class="grid">
+      <div class="card">
+        <h3>RAW, three ways</h3>
+        <p>Use dcraw if you have it, otherwise the built-in decoder, otherwise the
+          camera's own JPEG preview. CR2, CR3, NEF, ARW, DNG, ORF, RW2, RAF, PEF and more.</p>
+      </div>
+      <div class="card">
+        <h3>Lossless JPEG rotation</h3>
+        <p>Rotating rewrites the EXIF orientation instead of re-encoding the pixels, so
+          repeated turns never change the file size or degrade the image.</p>
+      </div>
+      <div class="card">
+        <h3>Rename series</h3>
+        <p>Select twenty images, type <code>shoot_###</code>, see the old and new names
+          side by side, then apply.</p>
+      </div>
+      <div class="card">
+        <h3>Adjustments per image</h3>
+        <p>Levels, gamma, brightness and contrast with live preview. The next photo
+          starts neutral, and one button resets everything.</p>
+      </div>
+      <div class="card">
+        <h3>It watches the folder</h3>
+        <p>Copy a file in and the grid follows within a second. Drag files onto the
+          window and they are copied into the folder you are looking at.</p>
+      </div>
+      <div class="card">
+        <h3>Formats from the old days</h3>
+        <p>PCX, DIB, DCX, PSD, Utah RLE and friends, next to JPEG, PNG, TIFF, WebP,
+          GIF, BMP, ICO and TGA.</p>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Get started</h2>
+    <div class="two">
+      <div>
+        <p class="lead">Unzip and run. No installer, no registry writes, no Visual C++
+          redistributable — the C runtime is linked in.</p>
+        <pre><code>det_view-gui.exe                 open your Pictures folder
+det_view-gui.exe "D:\shoot"      open a folder
+det_view-gui.exe "photo.jpg"     open one image
+det_view-gui.exe "D:\shoot" --gallery   gallery mode</code></pre>
+      </div>
+      <div>
+        <p class="lead">The command line tool does the batch work:</p>
+        <pre><code>det_view.exe bench &lt;folder&gt;
+det_view.exe convert &lt;in&gt; &lt;out&gt;
+det_view.exe rotate &lt;file&gt; --deg 90
+det_view.exe sheet &lt;folder&gt; &lt;out.png&gt;
+det_view.exe html &lt;folder&gt; &lt;out.htm&gt;
+det_view.exe batch-rename &lt;folder&gt;
+det_view.exe cache purge</code></pre>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Open source</h2>
+    <div class="two">
+      <div>
+        <p class="lead">MIT licensed. It is a clean-room rebuild of the classic browser
+          workflow — no code from any commercial product, and the parts that once were
+          have been rewritten.</p>
+        <ul class="plain">
+          <li>Rust + egui, no C++ runtime</li>
+          <li>100+ tests over decoders, rotation, levels and templating</li>
+          <li>Third-party crates keep their own licences</li>
+        </ul>
+      </div>
+      <div>
+        <p class="lead">Build it yourself:</p>
+        <pre><code>git clone https://github.com/RetroUpgrade-YouTube/det_view
+cd det_view
+cargo build --release
+cargo test</code></pre>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <div>DET_VIEW — free and open source, MIT. Built by RetroUpgrade.</div>
+  </footer>
+
+</div>
+</body>
+</html>

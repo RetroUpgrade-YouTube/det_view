@@ -1,0 +1,1825 @@
+use eframe::egui;
+use rayon::prelude::*;
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[path = "cache.rs"]
+mod cache;
+#[path = "legacy.rs"]
+mod legacy;
+#[path = "descript.rs"]
+mod descript;
+#[path = "flip.rs"]
+mod flip;
+#[path = "levels.rs"]
+mod levels;
+#[path = "sheet.rs"]
+mod sheet;
+#[path = "gallery.rs"]
+mod gallery;
+#[path = "lightbox.rs"]
+mod lightbox;
+
+const THUMB_MAX: u32 = 512;
+
+const EXTS: &[&str] = &[
+    "jpg", "jpeg", "png", "gif", "bmp", "tif", "tiff", "webp", "ico", "tga",
+    "pcx", "dib", "dcx", "psd", "rle", "wmf", "emf",
+];
+
+fn is_image(p: &std::path::Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| EXTS.contains(&e.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+struct Job {
+    idx: usize,
+    path: PathBuf,
+}
+
+struct Thumb {
+    path: PathBuf,
+    tex: Option<egui::TextureHandle>,
+    dims: (u32, u32),
+    failed: bool,
+    bytes: u64,
+}
+
+struct App {
+    root: PathBuf,
+    dirs: Vec<PathBuf>,
+    thumbs: Vec<Thumb>,
+    selected: Option<usize>,
+    rx: Option<Receiver<(usize, Arc<egui::ColorImage>, (u32, u32), bool)>>,
+    preview_rx: Option<Receiver<(usize, Arc<egui::ColorImage>, (u32, u32))>>,
+    preview_for: Option<usize>,
+    preview_tex: Option<egui::TextureHandle>,
+    preview_dims: (u32, u32),
+    preview_failed: bool,
+    loading: usize,
+    thumb_px: f32,
+    cache: cache::Cache,
+    hits: usize,
+    misses: usize,
+    view_mode: bool,
+    fit: bool,
+    slideshow: bool,
+    slide_secs: f32,
+    last_advance: Instant,
+    descripts: std::collections::HashMap<String, String>,
+    status: String,
+    purge_on_exit: bool,
+    lv: levels::Params,
+    lb_open: bool,
+    lb_template: String,
+    lb_order: Vec<String>,
+    ok_pending: bool,
+    theme_mode: u8, // 0 auto (follows system), 1 dark, 2 light - the toggle is ours; egui's built-in themes
+    theme_key: Option<(u8, bool)>,
+    preview_cache: std::collections::HashMap<PathBuf, (Arc<egui::ColorImage>, egui::TextureHandle, u32, u32)>,
+    pc_order: std::collections::VecDeque<PathBuf>, // LRU order for preview_cache
+    lv_preview_tex: Option<egui::TextureHandle>,
+    lv_preview_dims: (u32, u32),
+    lv_dirty: bool,
+    last_lv: Instant,
+    lv_pending: bool,
+    lv_for: Option<usize>,
+    pv_zoom: f32,
+    pv_for: Option<usize>,
+    clipboard: Vec<PathBuf>,
+    dlg: Option<Dlg>,
+    show_options: bool,
+    opt_tab: u8,
+    auto_refresh: bool,
+    show_left: bool,
+    show_right: bool,
+    show_labels: bool,
+    sel_set: std::collections::BTreeSet<usize>,
+    show_system: bool,
+    dir_sig: (usize, u64),
+    last_poll: Instant,
+    rename_tpl: String,
+    rename_start: u32,
+    full_screen: bool,
+    full_screen_applied: bool,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        let purge_on_exit = std::env::args().any(|a| a == "--purge");
+        let no_cache = std::env::args().any(|a| a == "--no-cache");
+        let arg = std::env::args()
+            .skip(1)
+            .find(|a| !a.starts_with("--"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+        // passing a file opens its folder with that image already in view mode
+        let (root, open_file) = if arg.is_file() {
+            (arg.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from(".")), Some(arg))
+        } else {
+            (arg, None)
+        };
+
+        let mut app = App {
+            root: root.clone(),
+            dirs: Vec::new(),
+            thumbs: Vec::new(),
+            selected: None,
+            rx: None,
+            preview_rx: None,
+            preview_for: None,
+            preview_tex: None,
+            preview_dims: (1, 1),
+            preview_failed: false,
+            loading: 0,
+            thumb_px: 112.0,
+            cache: cache::Cache::new(!no_cache),
+            hits: 0,
+            misses: 0,
+            view_mode: false,
+            fit: true,
+            slideshow: false,
+            slide_secs: 3.0,
+            last_advance: Instant::now(),
+            descripts: std::collections::HashMap::new(),
+            status: String::new(),
+            purge_on_exit,
+            lv: levels::Params::default(),
+            lb_open: std::env::var("DET_VIEW_LIGHTBOX").or_else(|_| std::env::var("ACDVIEW_LIGHTBOX")).is_ok(), // test hook (ours)
+            lb_template: lightbox::DEFAULT_TEMPLATE.to_string(),
+            lb_order: Vec::new(),
+            ok_pending: false,
+            theme_mode: 0,
+            theme_key: None,
+            preview_cache: std::collections::HashMap::new(),
+            pc_order: std::collections::VecDeque::new(),
+            lv_preview_tex: None,
+            lv_preview_dims: (1, 1),
+            lv_dirty: false,
+            last_lv: Instant::now(),
+            lv_pending: false,
+            lv_for: None,
+            pv_zoom: 1.0,
+            pv_for: None,
+            clipboard: Vec::new(),
+            dlg: None,
+            show_options: false,
+            opt_tab: 1,
+            auto_refresh: true,
+            show_left: true,
+            show_right: true,
+            show_labels: false,
+            sel_set: std::collections::BTreeSet::new(),
+            show_system: false,
+            dir_sig: (0, 0),
+            last_poll: Instant::now(),
+            rename_tpl: "###".to_string(),
+            rename_start: 1,
+            full_screen: false,
+            full_screen_applied: false,
+        };
+        // optional starting adjustments, so a preset can be launched and inspected
+        for (flag, slot) in [
+            ("--gamma", 0u8), ("--black", 1), ("--white", 2),
+            ("--brightness", 3), ("--contrast", 4),
+        ] {
+            let mut it = std::env::args();
+            while let Some(a) = it.next() {
+                if a == flag {
+                    if let Some(v) = it.next() {
+                        match slot {
+                            0 => app.lv.gamma = v.parse().unwrap_or(app.lv.gamma),
+                            1 => app.lv.black = v.parse().unwrap_or(app.lv.black),
+                            2 => app.lv.white = v.parse().unwrap_or(app.lv.white),
+                            3 => app.lv.brightness = v.parse().unwrap_or(app.lv.brightness),
+                            _ => app.lv.contrast = v.parse().unwrap_or(app.lv.contrast),
+                        }
+                    }
+                }
+            }
+        }
+        {
+            let mut it = std::env::args();
+            while let Some(a) = it.next() {
+                if a == "--zoom" {
+                    if let Some(v) = it.next() {
+                        app.pv_zoom = v.parse().unwrap_or(1.0);
+                    }
+                }
+            }
+        }
+        if std::env::args().any(|a| a == "--options") {
+            app.show_options = true;
+        }
+        // "gallery only": the layout Detlef asked for - maximum space for the grid
+        if std::env::args().any(|a| a == "--gallery") {
+            app.show_left = false;
+            app.show_right = false;
+            app.show_labels = true;
+        }
+        if std::env::args().any(|a| a == "--fullscreen") {
+            app.full_screen = true;
+            app.full_screen_applied = false;
+        }
+        // egui's default bar is a thin overlay that fades away; a browser needs a
+        // permanent one you can grab and drag for wide jumps.
+        {
+            let ctx = &cc.egui_ctx;
+            ctx.style_mut(|st| {
+                st.spacing.scroll.bar_width = 14.0;
+                st.spacing.scroll.floating = false;
+                st.spacing.scroll.bar_inner_margin = 2.0;
+                st.spacing.scroll.bar_outer_margin = 2.0;
+            });
+        }
+        app.lv_pending = app.lv != levels::Params::default();
+        eprintln!("startup lv = {:?} pending={}", app.lv, app.lv_pending);
+
+        app.scan(root);
+        if let Some(f) = open_file {
+            if let Some(idx) = app.thumbs.iter().position(|t| t.path == f) {
+                app.selected = Some(idx);
+                app.view_mode = true;
+            }
+        }
+        app
+    }
+
+    fn dir_sig_set(&self) -> (usize, u64) { self.dir_sig }
+
+    /// Cheap fingerprint of the folder: entry count plus newest mtime.
+    fn dir_sig(&self) -> (usize, u64) {
+        let mut count = 0usize;
+        let mut newest = 0u64;
+        if let Ok(rd) = std::fs::read_dir(&self.root) {
+            for e in rd.flatten() {
+                count += 1;
+                if let Ok(m) = e.metadata() {
+                    if let Ok(t) = m.modified() {
+                        if let Ok(d) = t.duration_since(std::time::UNIX_EPOCH) {
+                            newest = newest.max(d.as_secs());
+                        }
+                    }
+                }
+            }
+        }
+        (count, newest)
+    }
+
+    fn scan(&mut self, root: PathBuf) {
+        // selection survives refreshes - remembered by path and restored after rebuild (ours)
+        let keep = self.selected.and_then(|i| self.thumbs.get(i)).map(|t| t.path.clone());
+        self.root = root.clone();
+        self.thumbs.clear();
+        self.selected = None;
+        self.hits = 0;
+        self.misses = 0;
+        self.descripts = descript::load(&root);
+
+        let skip_system = !self.show_system;
+        self.dirs = std::fs::read_dir(&root)
+            .map(|rd| rd.filter_map(|e| e.ok())
+                .filter(|e| e.path().is_dir())
+                .filter(|e| {
+                    if !skip_system { return true; }
+                    let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+                    // system folders in a drive root look like an accident waiting to happen
+                    !(n == "$recycle.bin" || n == "system volume information" || n == "recycler")
+                })
+                .map(|e| e.path())
+                .collect())
+            .unwrap_or_default();
+        self.dirs.sort();
+
+        let files: Vec<PathBuf> = std::fs::read_dir(&root)
+            .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.is_file() && is_image(p)).collect())
+            .unwrap_or_default();
+
+        self.thumbs = files
+            .iter()
+            .map(|p| Thumb {
+                bytes: std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0),
+                path: p.clone(), tex: None, dims: (0, 0), failed: false,
+            })
+            .collect();
+
+        // Jobs carry paths only: cache lookup happens on the worker threads too.
+        // Reading every cached PNG on the UI thread blocked the first paint
+        // (~44 ms per 150 files here) and scaled badly on large folders.
+        let jobs: Vec<Job> = self.thumbs.iter().enumerate()
+            .map(|(i, t)| Job { idx: i, path: t.path.clone() })
+            .collect();
+        if let Some(kp) = &keep {
+            self.selected = self.thumbs.iter().position(|t| &t.path == kp);
+        }
+        if self.selected.is_none() && !self.thumbs.is_empty() {
+            self.selected = Some(0);
+        }
+        self.dir_sig = self.dir_sig();
+        self.loading = jobs.len();
+        self.misses = jobs.len() - self.hits;
+
+        if jobs.is_empty() {
+            return;
+        }
+        let (tx, rx) = channel();
+        self.rx = Some(rx);
+        let cache = self.cache.clone();
+        std::thread::spawn(move || {
+            // decode across cores via portable rayon (no GPU specifics) - ours
+            jobs.into_par_iter().for_each(|job| {
+                let Job { idx, path } = job;
+                // cache hit: decode the stored PNG (still off the UI thread)
+                if let Some((ow, oh, png)) = cache.get(&path) {
+                    let msg = match image::load_from_memory(&png) {
+                        Ok(img) => {
+                            let rgba = img.to_rgba8();
+                            let ci = egui::ColorImage::from_rgba_unmultiplied(
+                                [rgba.width() as usize, rgba.height() as usize], rgba.as_raw());
+                            (idx, Arc::new(ci), (ow, oh), true)
+                        }
+                        Err(_) => (idx, Arc::new(egui::ColorImage::new([1, 1], egui::Color32::DARK_RED)), (0, 0), true),
+                    };
+                    let _ = tx.send(msg);
+                    return;
+                }
+                let msg = match legacy::load_thumb(&path) {
+                    Ok(img) => {
+                        let dims = (img.width(), img.height());
+                        let th = img.thumbnail(THUMB_MAX, THUMB_MAX).to_rgba8();
+                        cache.put(&path, dims.0, dims.1, th.width(), th.height(), th.as_raw());
+                        let ci = egui::ColorImage::from_rgba_unmultiplied(
+                            [th.width() as usize, th.height() as usize], th.as_raw());
+                        (idx, Arc::new(ci), dims, false)
+                    }
+                    Err(_) => (idx, Arc::new(egui::ColorImage::new([1, 1], egui::Color32::DARK_RED)), (0, 0), false),
+                };
+                let _ = tx.send(msg);
+            });
+        });
+    }
+
+    fn upload(&mut self, ctx: &egui::Context, i: usize, ci: &egui::ColorImage, dims: (u32, u32)) {
+        if let Some(t) = self.thumbs.get_mut(i) {
+            if dims == (0, 0) {
+                // undecodable: keep tex None so the cell draws the ERR placeholder
+                t.failed = true;
+                t.tex = None;
+                return;
+            }
+            t.dims = dims;
+            t.tex = Some(ctx.load_texture(format!("t{}", i), ci.clone(), egui::TextureOptions::LINEAR));
+        }
+    }
+
+    fn drain(&mut self, ctx: &egui::Context) {
+        let mut done: Vec<(usize, Arc<egui::ColorImage>, (u32, u32), bool)> = Vec::new();
+        if let Some(rx) = &self.rx {
+            while let Ok(msg) = rx.try_recv() {
+                done.push(msg);
+            }
+        }
+        let n = done.len();
+        for (i, ci, dims, hit) in done {
+            if hit { self.hits += 1; }
+            self.upload(ctx, i, &ci, dims);
+        }
+        self.loading = self.loading.saturating_sub(n);
+        if n > 0 {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Load the full image for the preview pane, off the UI thread.
+    fn start_preview(&mut self, i: usize) {
+        let Some(t) = self.thumbs.get(i) else { return };
+        let path = t.path.clone();
+        // cached texture from a previous visit: instant, no decode/upload round-trip (ours)
+        if let Some((_, tex, w, h)) = self.preview_cache.get(&path).cloned() {
+            self.touch_pc(path);
+            self.preview_for = Some(i);
+            self.preview_tex = Some(tex);
+            self.preview_dims = (w, h);
+            self.preview_failed = false;
+            self.preview_rx = None;
+            return;
+        }
+        let (tx, rx) = channel();
+        self.preview_rx = Some(rx);
+        self.preview_for = Some(i);
+        self.preview_tex = None;
+        self.preview_failed = false;
+        std::thread::spawn(move || {
+            match legacy::load_any(&path) {
+                Ok(img) => {
+                    let dims = (img.width(), img.height());
+                    let small = img.thumbnail(1600, 1600).to_rgba8();
+                    let ci = egui::ColorImage::from_rgba_unmultiplied(
+                        [small.width() as usize, small.height() as usize], small.as_raw());
+                    let _ = tx.send((i, Arc::new(ci), dims));
+                }
+                // signal failure so the pane stops saying "loading"
+                Err(_) => {
+                    let _ = tx.send((i, Arc::new(egui::ColorImage::new([1, 1], egui::Color32::BLACK)), (0, 0)));
+                }
+            }
+        });
+    }
+
+    fn drain_preview(&mut self, ctx: &egui::Context) {
+        let mut got = None;
+        if let Some(rx) = &self.preview_rx {
+            if let Ok(m) = rx.try_recv() {
+                got = Some(m);
+            }
+        }
+        if let Some((i, ci, dims)) = got {
+            if dims == (0, 0) {
+                self.preview_failed = true;
+                self.preview_tex = None;
+                self.preview_rx = None;
+                ctx.request_repaint();
+                return;
+            }
+            self.preview_dims = dims;
+            let tex = ctx.load_texture(
+                format!("preview{}", i), (*ci).clone(), egui::TextureOptions::LINEAR);
+            if let Some(t) = self.thumbs.get(i) {
+                self.preview_cache.insert(t.path.clone(), (ci, tex.clone(), dims.0, dims.1));
+                self.touch_pc(t.path.clone()); // LRU cap 12 - dropped handles free their GPU texture
+            }
+            self.preview_tex = Some(tex);
+            self.lv_dirty = true; // live box base may have arrived with this image (ours)
+            self.preview_rx = None;
+            ctx.request_repaint();
+        }
+    }
+
+    /// LRU bookkeeping for the preview texture cache (ours).
+    fn touch_pc(&mut self, path: PathBuf) {
+        self.pc_order.retain(|p| p != &path);
+        self.pc_order.push_back(path);
+        while self.pc_order.len() > 12 {
+            if let Some(old) = self.pc_order.pop_front() {
+                self.preview_cache.remove(&old);
+            }
+        }
+    }
+
+    /// Apply the tested levels LUT to an egui ColorImage - same map_value math as apply().
+    fn lv_apply_ci(ci: &egui::ColorImage, p: &levels::Params) -> egui::ColorImage {
+        let mut out = egui::ColorImage::new([ci.size[0], ci.size[1]], egui::Color32::BLACK);
+        for (o, s) in out.pixels.iter_mut().zip(ci.pixels.iter()) {
+            *o = egui::Color32::from_rgba_unmultiplied(
+                levels::map_value(s.r(), p),
+                levels::map_value(s.g(), p),
+                levels::map_value(s.b(), p),
+                s.a(),
+            );
+        }
+        out
+    }
+
+    /// Recompute the adjusted preview from a base image.
+    /// Falls back to decoding the file when the preview cache has nothing yet,
+    /// which is what made the sliders silently do nothing before.
+    fn lv_refresh(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.sel_path() else { return };
+        let base: Option<std::sync::Arc<egui::ColorImage>> =
+            if let Some((ci, _, _, _)) = self.preview_cache.get(&path) {
+                Some(ci.clone())
+            } else {
+                legacy::load_any(&path).ok().map(|img| {
+                    let small = img.thumbnail(1024, 1024).to_rgba8();
+                    std::sync::Arc::new(egui::ColorImage::from_rgba_unmultiplied(
+                        [small.width() as usize, small.height() as usize], small.as_raw()))
+                })
+            };
+        let Some(base) = base else { return };
+        let applied = Self::lv_apply_ci(&base, &self.lv);
+        self.lv_preview_dims = (applied.size[0] as u32, applied.size[1] as u32);
+        self.lv_preview_tex = Some(ctx.load_texture("lvpreview", applied, egui::TextureOptions::LINEAR));
+        self.lv_dirty = false;
+    }
+
+    fn step(&mut self, delta: i32) {
+        if self.thumbs.is_empty() {
+            return;
+        }
+        let cur = self.selected.unwrap_or(0) as i32;
+        let next = (cur + delta).rem_euclid(self.thumbs.len() as i32);
+        self.selected = Some(next as usize);
+    }
+
+    fn sel_indices(&self) -> Vec<usize> {
+        if self.sel_set.is_empty() {
+            self.selected.into_iter().collect()
+        } else {
+            self.sel_set.iter().copied().collect()
+        }
+    }
+
+    /// every selected file, in on-screen order
+    fn sel_paths(&self) -> Vec<PathBuf> {
+        self.sel_indices().iter()
+            .filter_map(|i| self.thumbs.get(*i))
+            .map(|t| t.path.clone())
+            .collect()
+    }
+
+    fn sel_path(&self) -> Option<PathBuf> {
+        self.selected.and_then(|i| self.thumbs.get(i)).map(|t| t.path.clone())
+    }
+
+    fn do_flip_sel(&mut self, vertical: bool) {
+        let Some(p) = self.sel_path() else { return };
+        let r = legacy::load_any(&p).and_then(|img| { flip::apply(&img, vertical).save(&p).map_err(|e| e.to_string())?; Ok(()) });
+        match r {
+            Ok(()) => { self.status = format!("mirrored {}", p.file_name().unwrap_or_default().to_string_lossy()); self.preview_cache.remove(&p); self.preview_for = None; self.lv_dirty = true; let root = self.root.clone(); self.scan(root); }
+            Err(e) => self.status = format!("mirror failed: {e}"),
+        }
+    }
+
+    fn do_levels_apply(&mut self) {
+        let Some(p) = self.sel_path() else { return };
+        if let Err(e) = levels::validate(&self.lv) { self.status = e; return; }
+        let img = match legacy::load_any(&p) { Ok(i) => i, Err(e) => { self.status = e; return } };
+        let buf = img.to_rgb8().clone();
+        let out = match levels::apply(&buf, &self.lv) { Ok(o) => o, Err(e) => { self.status = e; return } };
+        let stem = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
+        let dst = p.parent().unwrap().join(format!("{stem}.levels.png"));
+        match image::DynamicImage::ImageRgb8(out).save(&dst) {
+            Ok(()) => { self.status = format!("levels -> {}", dst.file_name().unwrap_or_default().to_string_lossy()); self.lv_dirty = true; let root = self.root.clone(); self.scan(root); }
+            Err(e) => self.status = format!("levels failed: {e}"),
+        }
+    }
+
+    fn action_files(&self) -> Vec<PathBuf> {
+        // same deterministic filename order as the CLI commands
+        let mut v: Vec<PathBuf> = self.thumbs.iter().map(|t| t.path.clone()).collect();
+        v.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+        v
+    }
+
+    fn do_sheet(&mut self) {
+        let files = self.action_files();
+        if files.is_empty() { self.status = "nothing to sheet".into(); return; }
+        let cells: Vec<(image::ImageBuffer<image::Rgb<u8>, Vec<u8>>, u32, u32)> = files.iter().filter_map(|p| {
+            let img = legacy::load_any(p).ok()?;
+            Some((img.to_rgb8().clone(), img.width(), img.height()))
+        }).collect();
+        if cells.is_empty() { self.status = "nothing decodable".into(); return; }
+        let out = sheet::render(&cells, sheet::DEFAULT_COLUMNS, sheet::DEFAULT_CELL);
+        let dst = self.root.join("ImageMap.png"); // name mirrors the original plugin's own output naming
+        match image::DynamicImage::ImageRgb8(out).save(&dst) {
+            Ok(()) => self.status = format!("sheet -> {} ({} imgs)", "ImageMap.png", cells.len()),
+            Err(e) => self.status = format!("sheet failed: {e}"),
+        }
+    }
+
+    fn do_gallery(&mut self) {
+        let files = self.action_files();
+        if files.is_empty() { self.status = "nothing to gallery".into(); return; }
+        let page_dir = self.root.clone();
+        let thumbs = page_dir.join("thumbs");
+        if std::fs::create_dir_all(&thumbs).is_err() { self.status = "gallery: cannot make thumbs folder".into(); return; }
+        let mut entries: Vec<(String, String)> = Vec::new();
+        for p in &files {
+            let img = match legacy::load_any(p) { Ok(i) => i, Err(_) => continue };
+            let (fw, fh) = sheet::fit_size(img.width(), img.height(), sheet::DEFAULT_CELL);
+            let fit = image::imageops::resize(&img.to_rgb8().clone(), fw, fh, image::imageops::FilterType::Nearest);
+            let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+            let stem = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
+            if fit.save(thumbs.join(format!("{}.png", stem))).is_err() { continue; }
+            entries.push((name, format!("thumbs/{}.png", stem)));
+        }
+        let html = gallery::render(&entries, sheet::DEFAULT_COLUMNS as usize, "", "");
+        let dst = page_dir.join("ImageMap.htm"); // the original plugin's own output name
+        match std::fs::write(&dst, html) {
+            Ok(()) => self.status = format!("gallery -> {} ({} imgs)", "ImageMap.htm", entries.len()),
+            Err(e) => self.status = format!("gallery failed: {e}"),
+        }
+    }
+
+    fn batch_convert(&mut self) {
+        let dir = self.root.clone();
+        let out = dir.join("converted");
+        if std::fs::create_dir_all(&out).is_err() {
+            self.status = "cannot create converted/".into();
+            return;
+        }
+        let files: Vec<PathBuf> = self.thumbs.iter().map(|t| t.path.clone()).collect();
+        let total = files.len();
+        let done = files
+            .par_iter()
+            .filter_map(|p| {
+                let img = legacy::load_any(p).ok()?;
+                let stem = p.file_stem()?.to_string_lossy().to_string();
+                img.save(out.join(format!("{}.png", stem))).ok().map(|_| ())
+            })
+            .count();
+        self.status = format!("converted {}/{} -> converted\\", done, total);
+    }
+
+    /// Rotates every selected file. JPEGs take the lossless EXIF path; other
+    /// formats are re-encoded (PNG/BMP/TIFF are lossless formats anyway).
+    fn rotate_selected(&mut self) {
+        let paths = self.sel_paths();
+        if paths.is_empty() { return; }
+        let mut ok = 0usize;
+        let mut err: Option<String> = None;
+        for path in &paths {
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            if ext == "jpg" || ext == "jpeg" {
+                match legacy::exif::rotate_jpeg_file(path) {
+                    Ok(_) => ok += 1,
+                    Err(e) => err = Some(e),
+                }
+            } else {
+                match legacy::load_any(path) {
+                    Ok(img) => {
+                        if img.rotate90().save(path).is_ok() { ok += 1 } else { err = Some("save failed".into()) }
+                    }
+                    Err(e) => err = Some(e),
+                }
+            }
+        }
+        self.preview_cache.clear();
+        self.preview_for = None;
+        self.status = match err {
+            Some(e) => format!("rotated {}/{} - {}", ok, paths.len(), e),
+            None => format!("rotated {} file(s)", ok),
+        };
+        let root = self.root.clone();
+        self.scan(root);
+    }
+}
+
+fn is_sel_now(i: usize, set: &std::collections::BTreeSet<usize>, selected: Option<usize>) -> bool {
+    set.contains(&i) || (set.is_empty() && selected == Some(i))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Act {
+    Open, SlideShow, SlideShowRecursive,
+    Cut, Copy, Paste, Delete, SelectAll,
+    CopyTo, MoveTo, Rename, Describe, Props,
+    NewFolder, Refresh, Thumb(u32), Options,
+    Sheet, Gallery, Lightbox, Levels, Plugins, CacheStats,
+    About, Exit, AutoRefresh, Associate,
+}
+
+enum Dlg {
+    RenameSeries,
+    Rename(String),
+    CopyTo(String),
+    MoveTo(String),
+    Describe(String),
+    ConfirmDelete,
+}
+
+impl App {
+    fn unique_dir(&self, name: &str) -> PathBuf {
+        let mut p = self.root.join(name);
+        let mut n = 1;
+        while p.exists() {
+            p = self.root.join(format!("{} ({})", name, n));
+            n += 1;
+        }
+        p
+    }
+
+    fn apply_act(&mut self, a: Act, ctx: &egui::Context) {
+        match a {
+            Act::Open => {
+                if self.selected.is_some() { self.view_mode = true; }
+            }
+            Act::SlideShow => {
+                self.slideshow = true;
+                self.last_advance = Instant::now();
+                self.view_mode = true;
+            }
+            Act::SlideShowRecursive => {
+                // the original walks subfolders; we say so instead of pretending
+                self.slideshow = true;
+                self.last_advance = Instant::now();
+                self.status = "slide show (recursive flattening not implemented yet)".into();
+            }
+            Act::Cut | Act::Copy => {
+                self.clipboard = self.sel_path().into_iter().collect();
+                self.status = format!("{} file(s) on the internal clipboard", self.clipboard.len());
+            }
+            Act::Paste => {
+                let mut done = 0;
+                for src in self.clipboard.clone() {
+                    if let Some(name) = src.file_name() {
+                        let dst = self.root.join(name);
+                        if std::fs::copy(&src, &dst).is_ok() { done += 1; }
+                    }
+                }
+                self.status = format!("pasted {} file(s)", done);
+                let root = self.root.clone();
+                self.scan(root);
+            }
+            Act::Delete => {
+                if self.sel_path().is_some() { self.dlg = Some(Dlg::ConfirmDelete); }
+            }
+            Act::CopyTo => {
+                self.dlg = Some(Dlg::CopyTo(self.root.display().to_string()));
+            }
+            Act::MoveTo => {
+                self.dlg = Some(Dlg::MoveTo(self.root.display().to_string()));
+            }
+            Act::Rename => {
+                if self.sel_paths().len() > 1 {
+                    self.dlg = Some(Dlg::RenameSeries);
+                } else if let Some(p) = self.sel_path() {
+                    let n = p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+                    self.dlg = Some(Dlg::Rename(n));
+                }
+            }
+            Act::Describe => {
+                if let Some(p) = self.sel_path() {
+                    let key = p.file_name().map(|f| f.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+                    let cur = self.descripts.get(&key).cloned().unwrap_or_default();
+                    self.dlg = Some(Dlg::Describe(cur));
+                }
+            }
+            Act::Props => {
+                if let Some(p) = self.sel_path() {
+                    let md = std::fs::metadata(&p).ok();
+                    let dims = self.thumbs.get(self.selected.unwrap_or(0)).map(|t| t.dims).unwrap_or((0, 0));
+                    let size = md.as_ref().map(|m| m.len()).unwrap_or(0);
+                    let modified = md.as_ref().and_then(|m| m.modified().ok())
+                        .map(|t| t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0))
+                        .unwrap_or(0);
+                    let _ = modified;
+                    self.status = format!("{}  {}x{}  {} bytes  {}", p.display(), dims.0, dims.1, size,
+                        p.parent().map(|d| d.display().to_string()).unwrap_or_default());
+                }
+            }
+            Act::NewFolder => {
+                let dir = self.unique_dir("New Folder");
+                match std::fs::create_dir(&dir) {
+                    Ok(()) => { self.status = format!("created {}", dir.display()); let root = self.root.clone(); self.scan(root); }
+                    Err(e) => self.status = format!("new folder failed: {e}"),
+                }
+            }
+            Act::Refresh => {
+                let root = self.root.clone();
+                self.scan(root);
+                self.status = "refreshed".into();
+            }
+            Act::Thumb(px) => self.thumb_px = px as f32,
+            Act::Options => self.show_options = true,
+            Act::Sheet => self.do_sheet(),
+            Act::Gallery => self.do_gallery(),
+            Act::Lightbox => self.lb_open = true,
+            Act::Levels => {
+                self.status = "levels: use the sliders in the right panel".into();
+            }
+            Act::Plugins => {
+                self.status = "built-in decoders: jpg png gif bmp tif tga ico webp pcx dib dcx psd rle".into();
+            }
+            Act::CacheStats => {
+                let (n, b) = self.cache.stats();
+                self.status = format!("cache: {} files, {:.1} MiB", n, b as f64 / 1_048_576.0);
+            }
+            Act::About => {
+                self.status = "DET_VIEW - clean-room viewer, x64, MIT-style own code".into();
+            }
+            Act::Exit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Act::AutoRefresh => {}
+            Act::Associate => {
+                // per-user associations: no admin needed, easy to undo
+                let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+                let mut ok = 0usize;
+                for ext in ["jpg", "jpeg", "png", "gif", "bmp", "tif", "tiff", "webp"] {
+                    let key = format!("HKCU\\Software\\Classes\\.{}", ext);
+                    let a = std::process::Command::new("reg")
+                        .args(["add", &key, "/ve", "/d", "DET_VIEW.image", "/f"]).status();
+                    if a.map(|s| s.success()).unwrap_or(false) { ok += 1; }
+                }
+                let _ = std::process::Command::new("reg")
+                    .args(["add", "HKCU\\Software\\Classes\\DET_VIEW.image", "/ve", "/d", "DET_VIEW image", "/f"]).status();
+                let cmd = format!("\"{}\" --fullscreen \"%1\"", exe);
+                let _ = std::process::Command::new("reg")
+                    .args(["add", "HKCU\\Software\\Classes\\DET_VIEW.image\\shell\\open\\command", "/ve", "/d", &cmd, "/f"]).status();
+                self.status = format!("associated {} image types -> open full screen (undo: delete HKCU\\Software\\Classes\\DET_VIEW.image)", ok);
+            }
+            Act::SelectAll => self.status = format!("{} items in folder", self.thumbs.len()),
+        }
+    }
+
+    /// Dialog windows: rename, copy/move to, describe, delete confirm, options.
+    fn show_dialogs(&mut self, ctx: &egui::Context) {
+        if matches!(self.dlg, Some(Dlg::RenameSeries)) {
+            self.show_rename_series(ctx);
+            return;
+        }
+        if let Some(d) = self.dlg.take() {
+            let mut keep = true;
+            let mut cancel = false;
+            let mut commit = false;
+            let mut buf = match &d {
+                Dlg::Rename(s) | Dlg::CopyTo(s) | Dlg::MoveTo(s) | Dlg::Describe(s) => s.clone(),
+                Dlg::ConfirmDelete | Dlg::RenameSeries => String::new(),
+            };
+            let title = match &d {
+                Dlg::RenameSeries => "Rename series",
+                Dlg::Rename(_) => "Rename",
+                Dlg::CopyTo(_) => "Copy To...",
+                Dlg::MoveTo(_) => "Move To...",
+                Dlg::Describe(_) => "Describe...",
+                Dlg::ConfirmDelete => "Delete",
+            };
+            egui::Window::new(title).collapsible(false).resizable(false).open(&mut keep).show(ctx, |ui| {
+                match &d {
+                    Dlg::ConfirmDelete => {
+                        let n = self.sel_path().map(|p| p.file_name().unwrap_or_default().to_string_lossy().to_string()).unwrap_or_default();
+                        ui.label(format!("Delete {} permanently?", n));
+                        ui.label(egui::RichText::new("(the original uses the recycle bin; this does not)").small().weak());
+                    }
+                    Dlg::CopyTo(_) | Dlg::MoveTo(_) => {
+                        ui.label("target folder:");
+                        ui.text_edit_singleline(&mut buf);
+                    }
+                    Dlg::Rename(_) => {
+                        ui.label("new name:");
+                        ui.text_edit_singleline(&mut buf);
+                    }
+                    Dlg::Describe(_) => {
+                        ui.label("description:");
+                        ui.text_edit_singleline(&mut buf);
+                    }
+                    Dlg::RenameSeries => {}
+                }
+                ui.horizontal(|ui| {
+                    let ok = ui.button("OK").clicked();
+                    if ok { commit = true; }
+                    if ui.button("Cancel").clicked() { cancel = true; }
+                });
+            });
+            if cancel { keep = false; }
+            if commit {
+                match d {
+                    Dlg::ConfirmDelete => {
+                        if let Some(p) = self.sel_path() {
+                            match std::fs::remove_file(&p) {
+                                Ok(()) => { self.status = format!("deleted {}", p.display()); let root = self.root.clone(); self.scan(root); }
+                                Err(e) => self.status = format!("delete failed: {e}"),
+                            }
+                        }
+                    }
+                    Dlg::CopyTo(_) | Dlg::MoveTo(_) => {
+                        let move_it = matches!(d, Dlg::MoveTo(_));
+                        if let Some(src) = self.sel_path() {
+                            let dst_dir = PathBuf::from(buf.trim());
+                            if let Some(name) = src.file_name() {
+                                let dst = dst_dir.join(name);
+                                let r = if move_it { std::fs::rename(&src, &dst) } else { std::fs::copy(&src, &dst).map(|_| ()) };
+                                match r {
+                                    Ok(()) => self.status = format!("{} -> {}", if move_it { "moved" } else { "copied" }, dst.display()),
+                                    Err(e) => self.status = format!("failed: {e}"),
+                                }
+                            }
+                        }
+                    }
+                    Dlg::Rename(_) => {
+                        if let Some(src) = self.sel_path() {
+                            let dst = src.with_file_name(buf.trim());
+                            match std::fs::rename(&src, &dst) {
+                                Ok(()) => { self.status = format!("renamed -> {}", dst.file_name().unwrap_or_default().to_string_lossy()); let root = self.root.clone(); self.scan(root); }
+                                Err(e) => self.status = format!("rename failed: {e}"),
+                            }
+                        }
+                    }
+                    Dlg::RenameSeries => {}
+                    Dlg::Describe(_) => {
+                        if let Some(src) = self.sel_path() {
+                            let key = src.file_name().map(|f| f.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+                            let name = src.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+                            let _ = key;
+                            match descript::set(&self.root, &name, buf.trim()) {
+                                Ok(()) => {
+                                    self.descripts = descript::load(&self.root);
+                                    self.status = format!("description saved for {name}");
+                                }
+                                Err(e) => self.status = format!("describe failed: {e}"),
+                            }
+                        }
+                    }
+                }
+                self.dlg = None;
+            } else if keep {
+                self.dlg = Some(d);
+            }
+        }
+
+        if self.show_options {
+            let mut open = true;
+            egui::Window::new("Options").open(&mut open).default_width(520.0).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    for (lbl, idx) in [("Thumbnails", 1u8), ("Viewer", 2), ("Slide Show", 3), ("Display", 4)] {
+                        ui.selectable_value(&mut self.opt_tab, idx, lbl);
+                    }
+                });
+                ui.separator();
+                match self.opt_tab {
+                    1 => {
+                        ui.label("Thumbnail size");
+                        ui.add(egui::Slider::new(&mut self.thumb_px, 64.0..=256.0).text("px"));
+                        ui.checkbox(&mut self.auto_refresh, "Auto-refresh folder listing");
+                    }
+                    2 => {
+                        ui.checkbox(&mut self.fit, "Shrink to fit window when opening an image");
+                        ui.label("Viewer background follows the theme.");
+                    }
+                    3 => {
+                        ui.add(egui::Slider::new(&mut self.slide_secs, 0.5..=10.0).text("seconds per image"));
+                        ui.checkbox(&mut self.slideshow, "Slide show running");
+                    }
+                    _ => {
+                        ui.horizontal(|ui| {
+                            for (lbl, mode) in [("auto", 0u8), ("dark", 1), ("light", 2)] {
+                                ui.selectable_value(&mut self.theme_mode, mode, lbl);
+                            }
+                        });
+                        ui.checkbox(&mut self.purge_on_exit, "Purge thumbnail cache on exit");
+                    }
+                }
+                ui.separator();
+                ui.label(egui::RichText::new("Browser / File List / Filing / Miscellaneous tabs are not implemented yet.").small().weak());
+            });
+            self.show_options = open;
+        }
+    }
+
+    /// Rename a whole selection with a running number - the original's "Rename series".
+    fn show_rename_series(&mut self, ctx: &egui::Context) {
+        let names: Vec<String> = self.sel_paths().iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+            .collect();
+        if names.is_empty() {
+            self.dlg = None;
+            return;
+        }
+        let mut open = true;
+        let mut ok = false;
+        let mut cancel = false;
+        let mut tpl = self.rename_tpl.clone();
+        let mut start = self.rename_start;
+
+        egui::Window::new("Rename series").collapsible(false).resizable(false)
+            .open(&mut open).show(ctx, |ui| {
+                ui.label("Use #'s for the running number, * for the original name.");
+                ui.horizontal(|ui| {
+                    ui.label("Template:");
+                    ui.text_edit_singleline(&mut tpl);
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Start at:");
+                    ui.add(egui::DragValue::new(&mut start).speed(1.0).range(0..=999999));
+                });
+                ui.separator();
+                let plan = lightbox::plan(&names, &tpl, start as i64);
+                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                    egui::Grid::new("rename_series").striped(true).show(ui, |ui| {
+                        ui.label(egui::RichText::new("Old name").strong());
+                        ui.label(egui::RichText::new("New name").strong());
+                        ui.end_row();
+                        for (o, n) in &plan {
+                            ui.label(o);
+                            ui.label(n);
+                            ui.end_row();
+                        }
+                    });
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() { ok = true; }
+                    if ui.button("Cancel").clicked() { cancel = true; }
+                });
+            });
+
+        self.rename_tpl = tpl;
+        self.rename_start = start;
+
+        if ok {
+            let plan = lightbox::plan(&names, &self.rename_tpl, self.rename_start as i64);
+            let dir = self.root.clone();
+            let (mut done, mut failed) = (0usize, 0usize);
+            for (old, new) in plan {
+                if old == new { continue; }
+                if std::fs::rename(dir.join(&old), dir.join(&new)).is_ok() { done += 1 } else { failed += 1 }
+            }
+            self.status = if failed > 0 {
+                format!("renamed {}, {} failed (name in use?)", done, failed)
+            } else {
+                format!("renamed {} file(s)", done)
+            };
+            self.sel_set.clear();
+            let root = self.root.clone();
+            self.scan(root);
+            self.dlg = None;
+        } else if cancel || !open {
+            self.dlg = None;
+        }
+    }
+
+    /// The File/Edit/View/Go/Tools/Plug-ins/Database/Help bar.
+    fn menu_bar(&mut self, ui: &mut egui::Ui) -> Option<Act> {
+        let mut act = None;
+        egui::menu::bar(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                if ui.button("New Folder").clicked() { act = Some(Act::NewFolder); ui.close_menu(); }
+                if ui.button("Open").clicked() { act = Some(Act::Open); ui.close_menu(); }
+                if ui.button("Preview").clicked() { act = Some(Act::Open); ui.close_menu(); }
+                ui.separator();
+                if ui.button("Properties...").clicked() { act = Some(Act::Props); ui.close_menu(); }
+                ui.separator();
+                if ui.button("Exit").clicked() { act = Some(Act::Exit); ui.close_menu(); }
+            });
+            ui.menu_button("Edit", |ui| {
+                if ui.button("Cut").clicked() { act = Some(Act::Cut); ui.close_menu(); }
+                if ui.button("Copy").clicked() { act = Some(Act::Copy); ui.close_menu(); }
+                if ui.button("Paste").clicked() { act = Some(Act::Paste); ui.close_menu(); }
+                if ui.button("Delete").clicked() { act = Some(Act::Delete); ui.close_menu(); }
+                ui.separator();
+                if ui.button("Select All Files").clicked() { act = Some(Act::SelectAll); ui.close_menu(); }
+                ui.separator();
+                if ui.button("Copy To...").clicked() { act = Some(Act::CopyTo); ui.close_menu(); }
+                if ui.button("Move To...").clicked() { act = Some(Act::MoveTo); ui.close_menu(); }
+                if ui.button("Rename").clicked() { act = Some(Act::Rename); ui.close_menu(); }
+                if ui.button("Describe...").clicked() { act = Some(Act::Describe); ui.close_menu(); }
+            });
+            ui.menu_button("View", |ui| {
+                if ui.button("Thumbnails").clicked() { act = Some(Act::Thumb(112)); ui.close_menu(); }
+                if ui.button("Large Icons").clicked() { act = Some(Act::Thumb(192)); ui.close_menu(); }
+                if ui.button("Small Icons").clicked() { act = Some(Act::Thumb(72)); ui.close_menu(); }
+                ui.separator();
+                ui.checkbox(&mut self.show_left, "Drives and folders pane");
+                ui.checkbox(&mut self.show_right, "Preview and adjustments pane");
+                ui.checkbox(&mut self.show_labels, "File size and dimensions under thumbnails");
+                if ui.checkbox(&mut self.show_system, "Show system folders").changed() {
+                    let root = self.root.clone();
+                    self.scan(root);
+                }
+                ui.checkbox(&mut self.fit, "Fit to window");
+                ui.checkbox(&mut self.full_screen, "Full screen image (F11)");
+                ui.separator();
+                ui.checkbox(&mut self.auto_refresh, "Auto-Refresh");
+                ui.separator();
+                if ui.button("Refresh").clicked() { act = Some(Act::Refresh); ui.close_menu(); }
+            });
+            ui.menu_button("Go", |ui| {
+                if ui.button("Up").clicked() { act = Some(Act::Refresh); ui.close_menu(); }
+            });
+            ui.menu_button("Tools", |ui| {
+                if ui.button("Options...").clicked() { act = Some(Act::Options); ui.close_menu(); }
+                ui.separator();
+                if ui.button("Levels / Adjust").clicked() { act = Some(Act::Levels); ui.close_menu(); }
+                if ui.button("Contact Sheet").clicked() { act = Some(Act::Sheet); ui.close_menu(); }
+                if ui.button("HTML Gallery").clicked() { act = Some(Act::Gallery); ui.close_menu(); }
+                if ui.button("Lightbox").clicked() { act = Some(Act::Lightbox); ui.close_menu(); }
+                ui.separator();
+                if ui.button("Associate image types with DET_VIEW...").clicked() { act = Some(Act::Associate); ui.close_menu(); }
+            });
+            ui.menu_button("Plug-ins", |ui| {
+                if ui.button("Decoders...").clicked() { act = Some(Act::Plugins); ui.close_menu(); }
+            });
+            ui.menu_button("Database", |ui| {
+                if ui.button("Cache Statistics").clicked() { act = Some(Act::CacheStats); ui.close_menu(); }
+            });
+            ui.menu_button("Help", |ui| {
+                if ui.button("About DET_VIEW").clicked() { act = Some(Act::About); ui.close_menu(); }
+            });
+        });
+        act
+    }
+}
+
+
+impl Drop for App {
+    fn drop(&mut self) {
+        if self.purge_on_exit {
+            let n = self.cache.purge();
+            eprintln!("purged {} cached thumbnails", n);
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // dark/light/auto - egui's own built-in themes; auto follows the system theme (toggle ours)
+        let sys_dark = matches!(ctx.system_theme(), Some(egui::Theme::Dark));
+        let want_key = (self.theme_mode, sys_dark);
+        if self.theme_key != Some(want_key) {
+            ctx.set_visuals(match self.theme_mode {
+                1 => egui::Visuals::dark(),
+                2 => egui::Visuals::light(),
+                _ => {
+                    if sys_dark {
+                        egui::Visuals::dark()
+                    } else {
+                        egui::Visuals::light()
+                    }
+                }
+            });
+            self.theme_key = Some(want_key);
+        }
+        if self.full_screen != self.full_screen_applied {
+            self.full_screen_applied = self.full_screen;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.full_screen));
+        }
+        self.drain(ctx);
+
+        // auto-refresh: notice files dropped into the folder while it is open
+        if self.auto_refresh && self.last_poll.elapsed() > Duration::from_millis(900) {
+            self.last_poll = Instant::now();
+            let sig = self.dir_sig();
+            if sig != self.dir_sig_set() {
+                let root = self.root.clone();
+                self.scan(root);
+                self.status = "folder changed - refreshed".into();
+            }
+        }
+
+        // files dropped onto the window are copied into the folder being shown
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect()
+        });
+        if !dropped.is_empty() {
+            let mut n = 0usize;
+            for src in dropped {
+                if src.is_file() {
+                    if let Some(name) = src.file_name() {
+                        if std::fs::copy(&src, self.root.join(name)).is_ok() { n += 1; }
+                    }
+                }
+            }
+            if n > 0 {
+                self.status = format!("copied {} file(s) into this folder", n);
+                let root = self.root.clone();
+                self.scan(root);
+            }
+        }
+
+        // adjustments belong to one image: picking another starts from neutral again.
+        // The first frame is not a change - a level preset from the command line must survive.
+        if self.lv_for != self.selected {
+            let had_selection = self.lv_for.is_some();
+            self.lv_for = self.selected;
+            self.lv_preview_tex = None;
+            if had_selection && self.lv != levels::Params::default() {
+                self.lv = levels::Params::default();
+                self.status = "adjustments reset for the new image".into();
+            }
+            self.lv_pending = false;
+        }
+        // zoom resets only when the image actually changes, so a preset survives startup
+        if self.pv_for != self.selected {
+            if self.pv_for.is_some() {
+                self.pv_zoom = 1.0;
+            }
+            self.pv_for = self.selected;
+        }
+
+        // pending slider work runs here, so a throttled change is never lost
+        if self.lv_pending {
+            if self.last_lv.elapsed() >= Duration::from_millis(60) {
+                self.last_lv = Instant::now();
+                self.lv_pending = false;
+                self.lv_refresh(ctx);
+            } else {
+                // not due yet: keep waking up, otherwise an idle app never returns here
+                ctx.request_repaint_after(Duration::from_millis(16));
+            }
+        }
+
+        // LightBox drag window - surface verified from CX_LightBox.APL's own strings ("Drag and drop the
+        // thumbnails below to reorder the images." / "Then press OK to rename ..." / Cancel closes).
+        // Row splice uses lightbox::move_item (tested); previews use the tested engine port; GUI base 1 OURS.
+        if self.lb_open && self.lb_order.is_empty() {
+            self.lb_order = self.action_files().iter().map(|p| p.file_name().unwrap_or_default().to_string_lossy().to_string()).collect();
+        }
+        if self.lb_open {
+            let mut moves: Vec<(usize, usize)> = Vec::new();
+            let rows: Vec<(String, Option<egui::TextureHandle>)> = self.lb_order.iter().map(|n| (n.clone(), self.thumbs.iter().find(|t| t.path.file_name().map(|f| f.to_string_lossy() == *n).unwrap_or(false)).and_then(|t| t.tex.clone()))).collect();
+            let mut tmpl = self.lb_template.clone();
+            let mut open = true;
+            let mut ok_click = false;
+            let mut close_now = false;
+            egui::Window::new("lightbox").open(&mut open).default_pos([140.0, 60.0]).show(ctx, |ui| {
+                ui.horizontal(|ui| { ui.label("template:"); ui.text_edit_singleline(&mut tmpl); });
+                ui.label("# = position number (width = run length), * = original name, \\ escapes; drag a row onto another to reorder");
+                for (i, (name, tex)) in rows.iter().enumerate() {
+                    let (_rect, resp) = ui.allocate_exact_size(egui::vec2(360.0, 52.0), egui::Sense::drag());
+                    let painter = ui.painter();
+                    if let Some(t) = tex {
+                        let ir = egui::Rect::from_min_size(_rect.min, egui::vec2(48.0, 48.0));
+                        painter.image(t.id(), ir, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+                    }
+                    let preview = lightbox::apply_template(name, &tmpl, i, 1); // GUI default base 1 (ours)
+                    painter.text(_rect.min + egui::vec2(56.0, 6.0), egui::Align2::LEFT_TOP, format!("{} {} -> {}", i + 1, name, preview), egui::FontId::default(), egui::Color32::WHITE);
+                    resp.dnd_set_drag_payload(i); // rows are both drag sources and drop targets (Sense::drag)
+                    if let Some(p) = resp.dnd_hover_payload::<usize>() {
+                        if ui.input(|ii| ii.pointer.primary_released()) { moves.push((*p, i)); }
+                    }
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("OK - rename").clicked() { ok_click = true; }
+                    if ui.button("cancel").clicked() { close_now = true; }
+                });
+            });
+            self.lb_open = if close_now { false } else { open }; // cancel closes without renaming (plugin surface)
+            for (f, t) in &moves { lightbox::move_item(&mut self.lb_order, *f, *t); }
+            self.lb_template = tmpl;
+            if ok_click {
+                let plan_rows = lightbox::plan(&self.lb_order, &self.lb_template, 1);
+                let empties: Vec<&String> = plan_rows.iter().filter(|r| r.1.is_empty()).map(|r| &r.0).collect();
+                let mut sorted: Vec<(String, String)> = plan_rows.clone(); sorted.sort_by(|a, b| a.1.cmp(&b.1));
+                let dups: Vec<&[(String, String)]> = sorted.windows(2).filter(|w| w[0].1 == w[1].1).collect();
+                if !empties.is_empty() || !dups.is_empty() {
+                    // refusals mirror the plugin's own strings (empty names / duplicate filenames)
+                    self.status = format!("lightbox refused: {} empty, {} duplicate(s)", empties.len(), dups.len());
+                } else {
+                    let mut done = 0usize;
+                    for (from, to) in &plan_rows {
+                        if from == to { continue; }
+                        match std::fs::rename(self.root.join(from), self.root.join(to)) {
+                            Ok(()) => done += 1,
+                            Err(e) => { self.status = format!("lightbox: rename {} failed: {}", from, e); break; }
+                        }
+                    }
+                    if !self.status.starts_with("lightbox: rename") { self.status = format!("lightbox renamed {} file(s)", done); }
+                    self.lb_order.clear(); // rebuild next open from the new state
+                }
+            }
+        }
+
+        if self.slideshow
+            && self.selected.is_some()
+            && self.last_advance.elapsed() > Duration::from_secs_f32(self.slide_secs)
+        {
+            self.step(1);
+            self.last_advance = Instant::now();
+        }
+
+        if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::ArrowDown)) {
+            self.step(1);
+            self.last_advance = Instant::now();
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::ArrowUp)) {
+            self.step(-1);
+            self.last_advance = Instant::now();
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.view_mode = false;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Enter)) && self.selected.is_some() {
+            self.view_mode = true;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::F)) {
+            self.fit = !self.fit;
+        }
+        // M mirrors the selected file in place (Shift+M vertically) - shared tested module, thin glue
+        if ctx.input(|i| i.modifiers.shift && i.key_pressed(egui::Key::M)) && self.selected.is_some() {
+            self.do_flip_sel(true);
+        } else if ctx.input(|i| !i.modifiers.shift && i.key_pressed(egui::Key::M)) && self.selected.is_some() {
+            self.do_flip_sel(false);
+        }
+        if self.slideshow && ctx.input(|i| i.pointer.any_click()) {
+            self.slideshow = false;
+            self.status = "slide show stopped".into();
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::F2)) {
+            self.apply_act(Act::Rename, ctx);
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
+            self.full_screen = !self.full_screen;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.full_screen));
+        }
+        if ctx.input(|i| i.modifiers.command) {
+            if ctx.input(|i| i.key_pressed(egui::Key::A)) {
+                self.sel_set = (0..self.thumbs.len()).collect();
+                self.status = format!("{} selected", self.sel_set.len());
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::C)) { self.apply_act(Act::Copy, ctx); }
+            if ctx.input(|i| i.key_pressed(egui::Key::X)) { self.apply_act(Act::Cut, ctx); }
+            if ctx.input(|i| i.key_pressed(egui::Key::V)) { self.apply_act(Act::Paste, ctx); }
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
+            self.slideshow = !self.slideshow;
+            self.last_advance = Instant::now();
+        }
+
+        if let Some(i) = self.selected {
+            if self.preview_for != Some(i) {
+                self.start_preview(i);
+            }
+        } else {
+            self.preview_for = None;
+            self.preview_tex = None;
+        }
+        self.drain_preview(ctx);
+
+        if self.view_mode {
+            if let Some(i) = self.selected {
+                let name = self.thumbs.get(i)
+                    .and_then(|t| t.path.file_name())
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                egui::TopBottomPanel::top("viewbar").show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button("<- grid  (Esc)").clicked() {
+                            self.view_mode = false;
+                        }
+                        ui.separator();
+                        ui.label(egui::RichText::new(name).strong());
+                        ui.label(egui::RichText::new(format!("{} / {}", i + 1, self.thumbs.len())).weak());
+                        ui.separator();
+                        if ui.selectable_label(self.fit, "fit").clicked() {
+                            self.fit = true;
+                        }
+                        if ui.selectable_label(!self.fit, "1:1").clicked() {
+                            self.fit = false;
+                        }
+                        if let Some(t) = self.thumbs.get(i) {
+                            ui.separator();
+                            ui.label(egui::RichText::new(format!("{} x {}", t.dims.0, t.dims.1)).weak());
+                            if let Some(d) = t.path.file_name().and_then(|n| self.descripts.get(&n.to_string_lossy().to_ascii_lowercase())) {
+                                if !d.is_empty() { ui.separator(); ui.label(egui::RichText::new(d).small()); }
+                            }
+                        }
+                    });
+                });
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if self.full_screen {
+                        // full screen: black canvas, image fitted to the screen
+                        ui.painter().rect_filled(ui.max_rect(), 0.0, egui::Color32::BLACK);
+                    }
+                    let full = self.preview_for == Some(i);
+                    let (tex, dims) = if full {
+                        (self.preview_tex.as_ref(), self.preview_dims)
+                    } else {
+                        (self.thumbs.get(i).and_then(|t| t.tex.as_ref()), self.thumbs.get(i).map(|t| t.dims).unwrap_or((1, 1)))
+                    };
+                    match tex {
+                        Some(tex) => {
+                            if self.fit {
+                                let avail = ui.available_size();
+                                let s = (avail.x / dims.0.max(1) as f32)
+                                    .min(avail.y / dims.1.max(1) as f32)
+                                    .max(0.01);
+                                let size = egui::vec2(dims.0 as f32 * s, dims.1 as f32 * s);
+                                let rect = egui::Rect::from_center_size(ui.max_rect().center(), size);
+                                ui.painter().image(tex.id(), rect,
+                                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                    egui::Color32::WHITE);
+                            } else {
+                                egui::ScrollArea::both().show(ui, |ui| {
+                                    let size = egui::vec2(dims.0 as f32, dims.1 as f32);
+                                    ui.image((tex.id(), size));
+                                });
+                            }
+                        }
+                        None => {
+                            ui.centered_and_justified(|ui| {
+                                let msg = if self.preview_failed { "cannot decode this file" } else { "loading..." };
+                                ui.label(egui::RichText::new(msg).weak());
+                            });
+                        }
+                    }
+                });
+                ctx.request_repaint();
+                self.drain_preview(ctx);
+                return;
+            }
+        }
+
+        // menu bar: File / Edit / View / Go / Tools / Plug-ins / Database / Help
+        let mut menu_act: Option<Act> = None;
+        egui::TopBottomPanel::top("menubar").show(ctx, |ui| {
+            menu_act = self.menu_bar(ui);
+        });
+        if let Some(a) = menu_act {
+            self.apply_act(a, ctx);
+        }
+
+        egui::TopBottomPanel::top("bar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("DET_VIEW");
+                ui.separator();
+                if ui.button(".. up").clicked() {
+                    if let Some(p) = self.root.parent() {
+                        let p = p.to_path_buf();
+                        self.scan(p);
+                    }
+                }
+                ui.label(self.root.display().to_string());
+                ui.separator();
+                ui.label(format!("{} img", self.thumbs.len()));
+                ui.label(egui::RichText::new(format!("{} cache", self.hits)).weak());
+                if self.loading > 0 {
+                    ui.spinner();
+                    ui.label(format!("{} decoding", self.loading));
+                }
+                ui.separator();
+                ui.label("size");
+                ui.add(egui::Slider::new(&mut self.thumb_px, 64.0..=256.0).show_value(false));
+                ui.separator();
+                for (label, mode) in [("auto", 0u8), ("dark", 1), ("light", 2)] {
+                    if ui.selectable_label(self.theme_mode == mode, label).clicked() {
+                        self.theme_mode = mode;
+                    }
+                }
+            });
+            // second toolbar row - action buttons never clip at default window width (ours)
+            ui.horizontal(|ui| {
+                let show_label = if self.slideshow { "■ stop show" } else { "▶ slideshow" };
+                if ui.selectable_label(self.slideshow, show_label).clicked() {
+                    self.slideshow = !self.slideshow;
+                    self.last_advance = Instant::now();
+                }
+                ui.add(egui::Slider::new(&mut self.slide_secs, 0.5..=10.0).suffix("s").show_value(true));
+                if ui.button("rotate 90").clicked() {
+                    self.rotate_selected();
+                }
+                if ui.button("folder -> png").clicked() {
+                    self.batch_convert();
+                }
+                let mut cache_on = self.cache.enabled;
+                if ui.checkbox(&mut cache_on, "cache").changed() {
+                    self.cache = cache::Cache::new(cache_on);
+                    let root = self.root.clone();
+                    self.scan(root);
+                }
+                if ui.button("purge cache").clicked() {
+                    let n = self.cache.purge();
+                    self.status = format!("purged {} thumbs", n);
+                }
+                if ui.button("mirror").clicked() && self.selected.is_some() {
+                    self.do_flip_sel(false);
+                }
+                if ui.button("flip-v").clicked() && self.selected.is_some() {
+                    self.do_flip_sel(true);
+                }
+                if ui.button("sheet").clicked() {
+                    self.do_sheet();
+                }
+                if ui.button("gallery").clicked() {
+                    self.do_gallery();
+                }
+                if ui.button("lightbox").clicked() {
+                    self.lb_open = true;
+                }
+                if !self.status.is_empty() {
+                    ui.separator();
+                    ui.label(self.status.clone());
+                }
+            });
+        });
+
+        if self.show_left {
+        egui::SidePanel::left("folders").default_width(220.0).show(ctx, |ui| {
+            // drive picker - at a drive root '..' has nowhere to go, so pick another drive here (ours)
+            ui.label(egui::RichText::new("DRIVES").small().weak());
+            let mut goto_drive: Option<PathBuf> = None;
+            for c in b'A'..=b'Z' {
+                let p = PathBuf::from(format!("{}:\\", c as char));
+                if p.exists() && ui.selectable_label(false, format!("{}:\\", c as char)).clicked() {
+                    goto_drive = Some(p);
+                }
+            }
+            if let Some(p) = goto_drive {
+                self.scan(p);
+                return;
+            }
+            ui.label(egui::RichText::new("FOLDERS").small().weak());
+            let mut goto: Option<PathBuf> = None;
+            egui::ScrollArea::vertical()
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                .show(ui, |ui| {
+                for d in &self.dirs {
+                    let name = d.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    if ui.selectable_label(false, name).clicked() {
+                        goto = Some(d.clone());
+                    }
+                }
+            });
+            if let Some(p) = goto {
+                self.scan(p);
+            }
+        });
+        }
+
+        if let Some(i) = self.selected {
+            if self.show_right {
+            egui::SidePanel::right("preview").default_width(460.0).show(ctx, |ui| {
+                // gather everything from the thumb first so no borrow of self outlives the controls below
+                let (name, dims_t, desc_opt, tex_thumb) = match self.thumbs.get(i) {
+                    Some(t) => {
+                        let name = t.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                        let desc = t.path.file_name()
+                            .and_then(|n| self.descripts.get(&n.to_string_lossy().to_ascii_lowercase()))
+                            .cloned();
+                        (name, t.dims, desc, t.tex.clone())
+                    }
+                    None => (String::new(), (0, 0), None, None),
+                };
+                ui.label(name);
+                ui.label(egui::RichText::new(format!("{} x {}", dims_t.0, dims_t.1)).weak());
+                if let Some(d) = &desc_opt {
+                    if !d.is_empty() { ui.label(egui::RichText::new(d).small()); }
+                }
+                // levels controls - ranges are the original plugin's own, formulas documented in levels.rs
+                let mut lv_change = false;
+                ui.horizontal(|ui| {
+                    ui.label("black"); if ui.add(egui::Slider::new(&mut self.lv.black, 0..=255).show_value(true)).changed() { lv_change = true; }
+                    ui.label("white"); if ui.add(egui::Slider::new(&mut self.lv.white, 0..=255).show_value(true)).changed() { lv_change = true; }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("gamma"); if ui.add(egui::Slider::new(&mut self.lv.gamma, 0.1..=2.0)).changed() { lv_change = true; }
+                    ui.label("brightness"); if ui.add(egui::Slider::new(&mut self.lv.brightness, -100..=100).show_value(true)).changed() { lv_change = true; }
+                    ui.label("contrast"); if ui.add(egui::Slider::new(&mut self.lv.contrast, -100..=100).show_value(true)).changed() { lv_change = true; }
+                });
+                // slider changes mark a pending refresh; the work happens in update()
+                // so a throttled change is never dropped (egui's .changed() is per-frame)
+                if lv_change {
+                    self.lv_pending = true;
+                    ctx.request_repaint();
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("apply levels -> <name>.levels.png").clicked() {
+                        self.do_levels_apply();
+                    }
+                    // one click back to neutral instead of dragging five sliders
+                    if ui.button("reset all").on_hover_text("black 0, white 255, gamma 1.0, brightness 0, contrast 0").clicked() {
+                        self.lv = levels::Params::default();
+                        self.lv_preview_tex = None;
+                        self.lv_pending = false;
+                        self.status = "adjustments reset".into();
+                    }
+                });
+                ui.separator();
+                // full resolution when it has arrived, thumbnail until then
+                let full = self.preview_for == Some(i);
+                let lv_active = self.lv != levels::Params::default()
+                    && self.lv_preview_tex.is_some()
+                    && self.lv_for == Some(i);
+                let (tex, dims) = if lv_active {
+                    (self.lv_preview_tex.as_ref(), self.lv_preview_dims)
+                } else if full {
+                    (self.preview_tex.as_ref(), self.preview_dims)
+                } else {
+                    (tex_thumb.as_ref(), dims_t)
+                };
+                    if self.preview_failed && full && !lv_active {
+                        ui.label(egui::RichText::new("cannot decode this file").color(egui::Color32::from_rgb(200, 90, 90)));
+                        return;
+                    }
+                    if lv_active {
+                        ui.label(egui::RichText::new("live preview - unsaved").small().weak());
+                    }
+                    match tex {
+                        Some(tex) => {
+                            // wheel over the preview zooms instead of scrolling; the scroll
+                            // area only appears once the image is larger than the pane
+                            let area = ui.available_rect_before_wrap();
+                            if ui.rect_contains_pointer(area) {
+                                let dy = ui.input(|i| i.raw_scroll_delta.y);
+                                if dy != 0.0 {
+                                    self.pv_zoom = (self.pv_zoom * (1.0 + dy * 0.0025)).clamp(0.1, 12.0);
+                                    // consume it so the scroll area below does not also scroll
+                                    ui.input_mut(|i| {
+                                        i.raw_scroll_delta = egui::Vec2::ZERO;
+                                        i.smooth_scroll_delta = egui::Vec2::ZERO;
+                                    });
+                                }
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(format!("zoom {:.0}%", self.pv_zoom * 100.0)).small().weak());
+                                if ui.small_button("fit").clicked() { self.pv_zoom = 1.0; }
+                                if ui.small_button("-").clicked() { self.pv_zoom = (self.pv_zoom / 1.25).clamp(0.1, 12.0); }
+                                if ui.small_button("+").clicked() { self.pv_zoom = (self.pv_zoom * 1.25).clamp(0.1, 12.0); }
+                            });
+                            let avail = ui.available_size();
+                            let fit = (avail.x / dims.0.max(1) as f32)
+                                .min(avail.y / dims.1.max(1) as f32)
+                                .min(1.0);
+                            let size = egui::vec2(
+                                (dims.0 as f32 * fit * self.pv_zoom).max(1.0),
+                                (dims.1 as f32 * fit * self.pv_zoom).max(1.0),
+                            );
+                            if size.x > avail.x || size.y > avail.y {
+                                // bigger than the pane: pan with scroll bars
+                                egui::ScrollArea::both().auto_shrink([false, false])
+                                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                                    .show(ui, |ui| {
+                                        ui.image((tex.id(), size));
+                                    });
+                            } else {
+                                ui.image((tex.id(), size));
+                            }
+                            if full && self.preview_tex.is_none() {
+                                ui.label(egui::RichText::new("loading full resolution...").weak());
+                            }
+                        }
+                        None => {
+                            ui.label(egui::RichText::new("loading...").weak());
+                        }
+                    }
+            });
+            }
+        }
+
+        self.show_dialogs(ctx);
+
+        let mut ctx_act: Option<Act> = None;
+        egui::CentralPanel::default().show(ctx, |ui| {
+            if self.thumbs.is_empty() {
+                ui.centered_and_justified(|ui| {
+                    ui.label(egui::RichText::new(format!(
+                        "no images in {}\n\nUse the folder list on the left, or '.. up'.",
+                        self.root.display()
+                    )).weak());
+                });
+                return;
+            }
+            // Ctrl+wheel over the grid resizes the thumbnails; a plain wheel scrolls.
+            if ui.rect_contains_pointer(ui.max_rect()) && ui.input(|i| i.modifiers.command) {
+                let dy = ui.input(|i| i.raw_scroll_delta.y);
+                if dy != 0.0 {
+                    self.thumb_px = (self.thumb_px * (1.0 + dy * 0.002)).clamp(48.0, 512.0);
+                    ui.input_mut(|i| {
+                        i.raw_scroll_delta = egui::Vec2::ZERO;
+                        i.smooth_scroll_delta = egui::Vec2::ZERO;
+                    });
+                }
+            }
+            let cell = self.thumb_px;
+            egui::ScrollArea::vertical()
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                .show(ui, |ui| {
+                let avail = ui.available_width();
+                let cols = ((avail / (cell + 12.0)).floor() as usize).max(1);
+                egui::Grid::new("grid").spacing([8.0, 8.0]).show(ui, |ui| {
+                    for (i, t) in self.thumbs.iter().enumerate() {
+                        if (i + 1) % cols == 1 && i > 0 {
+                            ui.end_row();
+                        }
+                        // uniform cells keep the rows aligned regardless of aspect ratio
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(cell, cell), egui::Sense::click());
+                        let bg = if is_sel_now(i, &self.sel_set, self.selected) {
+                            egui::Color32::from_rgb(38, 52, 74)
+                        } else {
+                            egui::Color32::from_gray(36)
+                        };
+                        ui.painter().rect_filled(rect, 3.0, bg);
+                        match &t.tex {
+                            Some(tex) => {
+                                // labels need their own strip, otherwise text lands on the image
+                                let label_h = if self.show_labels { 40.0 } else { 0.0 };
+                                let area = egui::Rect::from_min_size(
+                                    rect.min, egui::vec2(rect.width(), (rect.height() - label_h).max(1.0)));
+                                let s = (area.width() / t.dims.0.max(1) as f32)
+                                    .min(area.height() / t.dims.1.max(1) as f32);
+                                let sz = egui::vec2(
+                                    (t.dims.0 as f32 * s).max(1.0),
+                                    (t.dims.1 as f32 * s).max(1.0),
+                                );
+                                let img_rect = egui::Rect::from_center_size(area.center(), sz);
+                                ui.painter().image(
+                                    tex.id(),
+                                    img_rect,
+                                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                    egui::Color32::WHITE,
+                                );
+                            }
+                            None => {
+                                ui.painter().text(
+                                    rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    if t.failed { "ERR" } else { "..." },
+                                    egui::FontId::proportional(12.0),
+                                    egui::Color32::GRAY,
+                                );
+                            }
+                        }
+                        if self.show_labels && t.tex.is_some() {
+                            // three lines under the image: size, dimensions, filename.
+                            // clipped to the cell so a long name cannot spill into its neighbour.
+                            let clipped = ui.painter().with_clip_rect(rect);
+                            let kb = if t.bytes >= 1024 { t.bytes / 1024 } else { 1 };
+                            clipped.text(
+                                egui::pos2(rect.center().x, rect.bottom() - 30.0),
+                                egui::Align2::CENTER_CENTER,
+                                format!("{} KB", kb),
+                                egui::FontId::proportional(10.0),
+                                egui::Color32::from_gray(205),
+                            );
+                            clipped.text(
+                                egui::pos2(rect.center().x, rect.bottom() - 19.0),
+                                egui::Align2::CENTER_CENTER,
+                                format!("{}x{}", t.dims.0, t.dims.1),
+                                egui::FontId::proportional(10.0),
+                                egui::Color32::from_gray(160),
+                            );
+                            let mut nm = t.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                            let max_chars = ((rect.width() / 6.2) as usize).max(8);
+                            if nm.chars().count() > max_chars {
+                                nm = nm.chars().take(max_chars.saturating_sub(2)).collect::<String>() + "..";
+                            }
+                            clipped.text(
+                                egui::pos2(rect.center().x, rect.bottom() - 6.0),
+                                egui::Align2::CENTER_CENTER,
+                                nm,
+                                egui::FontId::proportional(9.5),
+                                egui::Color32::from_gray(185),
+                            );
+                        }
+                        let is_sel = self.sel_set.contains(&i)
+                            || (self.sel_set.is_empty() && self.selected == Some(i));
+                        if is_sel {
+                            ui.painter().rect_stroke(rect, 3.0, egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(90, 150, 240)));
+                        }
+                        if resp.clicked() {
+                            let mods = ctx.input(|ii| ii.modifiers);
+                            if mods.shift {
+                                // extend from the anchor to here
+                                let a = self.selected.unwrap_or(i);
+                                let (lo, hi) = if a <= i { (a, i) } else { (i, a) };
+                                self.sel_set.clear();
+                                for k in lo..=hi { self.sel_set.insert(k); }
+                            } else if mods.command {
+                                if self.sel_set.contains(&i) { self.sel_set.remove(&i); } else { self.sel_set.insert(i); }
+                            } else {
+                                self.sel_set.clear();
+                                self.sel_set.insert(i);
+                            }
+                            self.selected = Some(i);
+                        }
+                        if resp.secondary_clicked() {
+                            if !self.sel_set.contains(&i) {
+                                self.sel_set.clear();
+                                self.sel_set.insert(i);
+                            }
+                            self.selected = Some(i);
+                        }
+                        if resp.double_clicked() {
+                            self.selected = Some(i);
+                            self.view_mode = true;
+                        }
+                        // right-click menu, mirroring the original's file context menu
+                        resp.context_menu(|ui| {
+                            if ui.button("Open").clicked() { ctx_act = Some(Act::Open); ui.close_menu(); }
+                            if ui.button("Slide Show").clicked() { ctx_act = Some(Act::SlideShow); ui.close_menu(); }
+                            if ui.button("Slide Show Recursive").clicked() { ctx_act = Some(Act::SlideShowRecursive); ui.close_menu(); }
+                            ui.separator();
+                            if ui.button("Cut").clicked() { ctx_act = Some(Act::Cut); ui.close_menu(); }
+                            if ui.button("Copy").clicked() { ctx_act = Some(Act::Copy); ui.close_menu(); }
+                            ui.separator();
+                            if ui.button("Copy To...").clicked() { ctx_act = Some(Act::CopyTo); ui.close_menu(); }
+                            if ui.button("Move To...").clicked() { ctx_act = Some(Act::MoveTo); ui.close_menu(); }
+                            ui.separator();
+                            if ui.button("Delete").clicked() { ctx_act = Some(Act::Delete); ui.close_menu(); }
+                            if ui.button("Rename").clicked() { ctx_act = Some(Act::Rename); ui.close_menu(); }
+                            if ui.button("Describe...").clicked() { ctx_act = Some(Act::Describe); ui.close_menu(); }
+                            ui.separator();
+                            if ui.button("Properties...").clicked() { ctx_act = Some(Act::Props); ui.close_menu(); }
+                        });
+                        resp.on_hover_text(t.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+                    }
+                });
+            });
+        });
+        if let Some(a) = ctx_act {
+            self.apply_act(a, ctx);
+        }
+    }
+}
+
+/// Window icon from our own logo (assets/det_view_logo.png - ours, drawn for DET_VIEW).
+fn app_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../assets/det_view_logo.png");
+    let img = image::load_from_memory(bytes).ok()?.into_rgba8();
+    let (w, h) = (img.width(), img.height());
+    Some(egui::IconData { rgba: img.into_raw(), width: w, height: h })
+}
+
+fn main() -> eframe::Result<()> {
+    let mut vb = egui::ViewportBuilder::default().with_inner_size([1280.0, 860.0]);
+    if let Some(ic) = app_icon() {
+        vb = vb.with_icon(Arc::new(ic)); // our logo on the window (egui 0.29: with_icon takes Arc<IconData>)
+    }
+    let opts = eframe::NativeOptions { viewport: vb, ..Default::default() };
+    eframe::run_native("DET_VIEW", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
