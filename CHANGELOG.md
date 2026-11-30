@@ -19,8 +19,9 @@ First public release.
 ### Working with files
 - Multi-selection (Ctrl+click, Shift+click, Ctrl+A) with batch rotate, delete,
   copy and move.
-- Rename series dialog: template with # for a running number and * for the
-  original name, with a live old/new name preview.
+- Rename series dialog: template with a run of `#` for a running number (the run
+  length sets the zero padding, so `#` gives 1,2,3 and `###` gives 001,002,003)
+  and `*` for the original name, with a live old/new name preview.
 - Auto-refresh when files appear in the open folder, and drag-and-drop copy into
   the folder being viewed.
 - System folders ($RECYCLE.BIN, System Volume Information) hidden by default.

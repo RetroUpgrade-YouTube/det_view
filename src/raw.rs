@@ -46,6 +46,76 @@ fn via_dcraw(dcraw: &std::path::Path, file: &std::path::Path) -> Result<image::D
     image::load_from_memory(&out.stdout).map_err(|e| format!("dcraw output: {e}"))
 }
 
+/// Mean luma of an image, sampled (every 7th pixel) so a 36 MP frame is cheap.
+fn mean_luma(img: &image::DynamicImage) -> f64 {
+    let small = img.resize(64, 64, image::imageops::FilterType::Triangle);
+    let buf = small.to_rgb8();
+    if buf.is_empty() {
+        return 0.0;
+    }
+    let mut sum = 0.0f64;
+    let mut n = 0usize;
+    for px in buf.pixels() {
+        sum += 0.2126 * px[0] as f64 + 0.7152 * px[1] as f64 + 0.0722 * px[2] as f64;
+        n += 1;
+    }
+    if n == 0 { 0.0 } else { sum / n as f64 }
+}
+
+/// rawler hands back linear-ish data, which reads several stops dark next to the
+/// JPEG the camera would have produced. Match the camera preview's brightness with a
+/// gamma curve so the photograph looks like the photograph.
+fn match_camera_exposure(img: image::DynamicImage, target: f64) -> image::DynamicImage {
+    let current = mean_luma(&img);
+    if current < 4.0 || target < 4.0 {
+        return img;
+    }
+    // mean after a gamma g is roughly 255 * (current/255)^g; solve for the target
+    let g = ((target / 255.0).clamp(0.001, 0.999)).ln()
+        / ((current / 255.0).clamp(0.001, 0.999)).ln();
+    let g = g.clamp(0.45, 2.6);
+    if (g - 1.0).abs() < 0.02 {
+        return img;
+    }
+    let mut lut = [0u8; 256];
+    for (v, slot) in lut.iter_mut().enumerate() {
+        let x = v as f64 / 255.0;
+        *slot = (255.0 * x.powf(g)).round().clamp(0.0, 255.0) as u8;
+    }
+    let mut out = img.to_rgb8();
+    for px in out.pixels_mut() {
+        px[0] = lut[px[0] as usize];
+        px[1] = lut[px[1] as usize];
+        px[2] = lut[px[2] as usize];
+    }
+    image::DynamicImage::ImageRgb8(out)
+}
+
+/// Brightness reference from the camera's own preview (cheap: the smallest JPEG).
+fn camera_reference(bytes: &[u8]) -> Option<f64> {
+    let mut smallest: Option<(usize, image::DynamicImage)> = None;
+    let mut i = 0usize;
+    while i + 3 < bytes.len() {
+        if bytes[i] == 0xFF && bytes[i + 1] == 0xD8 && bytes[i + 2] == 0xFF {
+            if let Some(end) = find_eoi(bytes, i) {
+                let slice = &bytes[i..end];
+                if slice.len() < 400_000 {
+                    if let Ok(img) = image::load_from_memory(slice) {
+                        let area = img.width() as usize * img.height() as usize;
+                        if smallest.as_ref().map(|(a, _)| area < *a).unwrap_or(true) {
+                            smallest = Some((area, img));
+                        }
+                    }
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    smallest.map(|(_, img)| mean_luma(&img))
+}
+
 /// Full quality: dcraw when installed, else rawler, else the embedded preview. Falls back to the embedded preview when
 /// the format is not supported or development fails - better a picture than an error.
 pub fn load(path: &std::path::Path, bytes: &[u8]) -> Result<image::DynamicImage, String> {
@@ -57,7 +127,11 @@ pub fn load(path: &std::path::Path, bytes: &[u8]) -> Result<image::DynamicImage,
         }
     }
     match rawler::analyze::raw_to_srgb(path, &rawler::decoders::RawDecodeParams::default()) {
-        Ok(img) => Ok(img),
+        Ok(img) => {
+            // develop is linear-ish; match the camera's own preview brightness
+            let target = camera_reference(bytes).unwrap_or(128.0);
+            Ok(match_camera_exposure(img, target))
+        }
         Err(e) => preview(bytes).map_err(|p| {
             if why.is_empty() { format!("raw develop failed: {e}; {p}") }
             else { format!("raw develop failed: {e} / {why}; {p}") }

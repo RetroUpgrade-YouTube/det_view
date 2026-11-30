@@ -10,7 +10,7 @@ full-screen review — on modern hardware and modern formats.
 
 The workflow ACDSee 3.1 had 25 years ago is still the fastest way to cull a shoot:
 open the folder, look at the grid, double-click, arrow through, mark the keepers.
-This is a from-scratch rebuild of that workflow: no installer, no plugins, no
+This is a new implementation of that workflow: no installer, no plugins, no
 30-second startup, and it runs at the speed of the current machine instead of a
 2001 one.
 
@@ -83,13 +83,23 @@ Rust 1.75+ with the MSVC toolchain. `.cargo/config.toml` enables the static CRT.
 cargo test
 ```
 
-100+ tests cover the decoders, the EXIF rotation table, the levels maths, the
-gallery and lightbox templating, and the cache.
+Over a hundred test cases cover the decoders, the EXIF rotation table, the levels
+maths, the gallery and lightbox templating, and the cache.
 
 ## Licence
 
 MIT — see [LICENSE](LICENSE). Third-party crates keep their own licences; `dcraw`
 is not bundled, it is only used if you already have it.
+
+## Provenance
+
+The decoders, the thumbnail cache, the EXIF rotation and the file operations are
+written from published format specifications. A few of the older modules began as
+studies of how the original behaved — the rename template engine, the contact sheet
+layout, the HTML gallery and `descript.ion` handling. Those are being reimplemented
+from their public descriptions before this repository is published, so that nothing
+here is a derivative of another program's code. Until that is complete, treat this
+repository as not yet released.
 
 ## Status
 

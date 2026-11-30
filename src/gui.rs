@@ -1820,6 +1820,18 @@ fn main() -> eframe::Result<()> {
     if let Some(ic) = app_icon() {
         vb = vb.with_icon(Arc::new(ic)); // our logo on the window (egui 0.29: with_icon takes Arc<IconData>)
     }
-    let opts = eframe::NativeOptions { viewport: vb, ..Default::default() };
-    eframe::run_native("DET_VIEW", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    // wgpu first: it reaches DirectX 12 and the Windows software adapter, so the app
+    // also starts in RDP sessions and sandboxes where OpenGL is capped at 1.1.
+    // glow stays as the fallback for machines where wgpu has no adapter at all.
+    let mut opts = eframe::NativeOptions { viewport: vb.clone(), ..Default::default() };
+    opts.renderer = eframe::Renderer::Wgpu;
+    match eframe::run_native("DET_VIEW", opts, Box::new(|cc| Ok(Box::new(App::new(cc))))) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            eprintln!("wgpu backend unavailable ({e}), retrying with OpenGL");
+            let mut fallback = eframe::NativeOptions { viewport: vb, ..Default::default() };
+            fallback.renderer = eframe::Renderer::Glow;
+            eframe::run_native("DET_VIEW", fallback, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+        }
+    }
 }

@@ -15,7 +15,9 @@ path = "src/gui.rs"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "bmp", "tiff", "webp", "ico", "tga"] }
 rayon = "1.10"
 walkdir = "2.5"
-eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts"] }
+# both backends: wgpu (DirectX 12, with a software adapter) is the default because
+# OpenGL is only 1.1 in RDP sessions and Windows sandboxes; glow is the fallback.
+eframe = { version = "0.29", default-features = false, features = ["glow", "wgpu", "default_fonts"] }
 rawler = "0.8.0"
 
 [target.'cfg(windows)'.dependencies]

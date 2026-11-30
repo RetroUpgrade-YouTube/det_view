@@ -204,9 +204,11 @@ det_view.exe cache purge</code></pre>
     <h2>Open source</h2>
     <div class="two">
       <div>
-        <p class="lead">MIT licensed. It is a clean-room rebuild of the classic browser
-          workflow — no code from any commercial product, and the parts that once were
-          have been rewritten.</p>
+        <p class="lead">MIT licensed, written independently in Rust. The decoders are
+          implemented from published format specifications. A few older modules —
+          rename templating, contact sheet, HTML gallery, <code>descript.ion</code> —
+          are being rewritten from their public descriptions before the first public
+          release, so that nothing here derives from another program's code.</p>
         <ul class="plain">
           <li>Rust + egui, no C++ runtime</li>
           <li>100+ tests over decoders, rotation, levels and templating</li>
