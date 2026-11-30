@@ -30,6 +30,10 @@ const THUMB_MAX: u32 = 512;
 const EXTS: &[&str] = &[
     "jpg", "jpeg", "png", "gif", "bmp", "tif", "tiff", "webp", "ico", "tga",
     "pcx", "dib", "dcx", "psd", "rle", "wmf", "emf",
+    // camera raw: the decoders handled these, but the browser filtered them out, so
+    // raw files were invisible in the grid (found while testing EXIF columns)
+    "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "dng", "orf", "rw2",
+    "raf", "pef", "srw", "mrw", "3fr", "erf", "mef", "mos", "x3f", "raw",
 ];
 
 fn is_image(p: &std::path::Path) -> bool {
@@ -60,6 +64,10 @@ struct App {
     selected: Option<usize>,
     rx: Option<Receiver<(usize, Arc<egui::ColorImage>, (u32, u32), bool)>>,
     preview_rx: Option<Receiver<(usize, Arc<egui::ColorImage>, (u32, u32))>>,
+    prefetch_rx: Option<Receiver<(usize, Arc<egui::ColorImage>, (u32, u32))>>,
+    prefetch_inflight: std::collections::HashSet<usize>,
+    prefetched_for: Option<usize>,
+    verbose: bool,
     preview_for: Option<usize>,
     preview_tex: Option<egui::TextureHandle>,
     preview_dims: (u32, u32),
@@ -86,7 +94,8 @@ struct App {
     conv_dir: String,
     conv_overwrite: u8,
     conv_remove: bool,
-    cols: [bool; 6],
+    cols: [bool; 12],
+    exif_cache: std::collections::HashMap<PathBuf, legacy::exif::Summary>,
     list_sort: u8,
     list_asc: bool,
     saved_snapshot: String,
@@ -159,6 +168,10 @@ impl App {
             selected: None,
             rx: None,
             preview_rx: None,
+            prefetch_rx: None,
+            prefetch_inflight: std::collections::HashSet::new(),
+            prefetched_for: None,
+            verbose: std::env::args().any(|a| a == "--verbose"),
             preview_for: None,
             preview_tex: None,
             preview_dims: (1, 1),
@@ -186,7 +199,8 @@ impl App {
             conv_dir: String::new(),
             conv_overwrite: 0,
             conv_remove: false,
-            cols: [true, true, true, true, true, true],
+            cols: [true, true, true, true, true, true, false, false, false, false, false, false],
+            exif_cache: std::collections::HashMap::new(),
             list_sort: 0,
             list_asc: true,
             saved_snapshot: String::new(),
@@ -340,6 +354,7 @@ impl App {
         let keep = self.selected.and_then(|i| self.thumbs.get(i)).map(|t| t.path.clone());
         self.root = root.clone();
         self.thumbs.clear();
+        self.exif_cache.clear();
         self.selected = None;
         self.hits = 0;
         self.misses = 0;
@@ -499,6 +514,69 @@ impl App {
                 }
             }
         });
+    }
+
+    /// Warm the two images either side of the current one so arrow-key and wheel
+    /// navigation in full screen shows the picture instead of "loading" - the thing
+    /// that makes the old viewer feel instant.
+    fn prefetch_around(&mut self, centre: usize) {
+        if self.prefetched_for == Some(centre) { return; }
+        self.prefetched_for = Some(centre);
+        if self.thumbs.is_empty() { return; }
+        let lo = centre.saturating_sub(2);
+        let hi = (centre + 2).min(self.thumbs.len() - 1);
+        let mut want: Vec<(usize, PathBuf)> = Vec::new();
+        for k in lo..=hi {
+            if k == centre { continue; }
+            let Some(t) = self.thumbs.get(k) else { continue };
+            if self.preview_cache.contains_key(&t.path) { continue; }
+            if self.prefetch_inflight.contains(&k) { continue; }
+            want.push((k, t.path.clone()));
+        }
+        if want.is_empty() { return; }
+        if self.verbose {
+            eprintln!("[det_view] prefetching {} image(s) around #{}", want.len(), centre + 1);
+        }
+        let (tx, rx) = channel();
+        self.prefetch_rx = Some(rx);
+        for (k, path) in want {
+            self.prefetch_inflight.insert(k);
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                if let Ok(img) = legacy::load_any(&path) {
+                    let dims = (img.width(), img.height());
+                    let small = img.thumbnail(1600, 1600).to_rgba8();
+                    let ci = egui::ColorImage::from_rgba_unmultiplied(
+                        [small.width() as usize, small.height() as usize], small.as_raw());
+                    let _ = tx.send((k, Arc::new(ci), dims));
+                }
+            });
+        }
+    }
+
+    fn drain_prefetch(&mut self, ctx: &egui::Context) {
+        let mut msgs = Vec::new();
+        if let Some(rx) = &self.prefetch_rx {
+            while let Ok(m) = rx.try_recv() { msgs.push(m); }
+        }
+        if msgs.is_empty() { return; }
+        if self.verbose { eprintln!("[det_view] prefetch ready: {} image(s) cached", msgs.len()); }
+        for (k, ci, dims) in msgs {
+            self.prefetch_inflight.remove(&k);
+            let tex = ctx.load_texture(
+                format!("prefetch{}", k), (*ci).clone(), egui::TextureOptions::LINEAR);
+            if let Some(t) = self.thumbs.get(k) {
+                self.preview_cache.insert(t.path.clone(), (ci, tex.clone(), dims.0, dims.1));
+                self.touch_pc(t.path.clone());
+            }
+            // the user is already looking at this one: show it now
+            if self.selected == Some(k) && self.preview_tex.is_none() && self.preview_rx.is_none() {
+                self.preview_tex = Some(tex);
+                self.preview_dims = dims;
+                self.preview_for = Some(k);
+            }
+        }
+        ctx.request_repaint();
     }
 
     fn drain_preview(&mut self, ctx: &egui::Context) {
@@ -791,24 +869,27 @@ impl App {
         }
     }
 
-    /// Details view: folders and images as sortable rows, with optional columns for
-    /// type, modified time, image properties and description.
+    /// Details view: folders and images as sortable rows. Columns beyond the file
+    /// facts are camera data (EXIF), parsed on demand and cached per file.
     fn render_list(&mut self, ui: &mut egui::Ui) {
         let text_col = ui.visuals().text_color();
         let weak_col = ui.visuals().weak_text_color();
-        // column order: 0 Name 1 Size 2 Type 3 Modified 4 Properties 5 Description
-        let headers = [(0u8, "Name"), (1, "Size"), (2, "Type"), (3, "Modified"), (4, "Image properties"), (5, "Description")];
+        const HEADERS: [(usize, &str); 12] = [
+            (0, "Name"), (1, "Size"), (2, "Type"), (3, "Modified"), (4, "Image properties"),
+            (5, "Description"), (6, "Camera"), (7, "Lens"), (8, "ISO"), (9, "Aperture"),
+            (10, "Shutter"), (11, "Focal"),
+        ];
         let mut new_sort: Option<u8> = None;
         ui.horizontal(|ui| {
-            for (col, label) in headers {
-                if col != 0 && !self.cols[col as usize] { continue; }
-                let arrow = if self.list_sort == col { if self.list_asc { "  ^" } else { "  v" } } else { "" };
-                if ui.button(format!("{}{}", label, arrow)).clicked() { new_sort = Some(col); }
+            for (col, label) in HEADERS {
+                if col != 0 && !self.cols[col] { continue; }
+                let arrow = if self.list_sort == col as u8 { if self.list_asc { "  ^" } else { "  v" } } else { "" };
+                if ui.button(format!("{}{}", label, arrow)).clicked() { new_sort = Some(col as u8); }
             }
             ui.menu_button("columns", |ui| {
-                for (col, label) in headers {
+                for (col, label) in HEADERS {
                     if col == 0 { continue; }
-                    ui.checkbox(&mut self.cols[col as usize], label);
+                    ui.checkbox(&mut self.cols[col], label);
                 }
             });
         });
@@ -822,60 +903,82 @@ impl App {
         let asc = self.list_asc;
         let descs = self.descripts.clone();
         let cols = self.cols;
+        let want_exif = cols[6] || cols[7] || cols[8] || cols[9] || cols[10] || cols[11];
+
+        // one pass to fetch what the rows need (only when those columns are visible)
+        let mut rows: Vec<(usize, String, u64, u64, String, (u32, u32), String, legacy::exif::Summary)> =
+            self.thumbs.iter().enumerate().map(|(i, t)| {
+                let name = t.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let ext = t.path.extension().map(|e| e.to_string_lossy().to_ascii_uppercase()).unwrap_or_default();
+                let key = name.to_ascii_lowercase();
+                let ex = if want_exif {
+                    if let Some(c) = self.exif_cache.get(&t.path) { c.clone() }
+                    else {
+                        let got = legacy::exif::summary_from_path(&t.path);
+                        self.exif_cache.insert(t.path.clone(), got.clone());
+                        got
+                    }
+                } else {
+                    legacy::exif::Summary::default()
+                };
+                (i, name, t.bytes, t.modified, ext, t.dims, descs.get(&key).cloned().unwrap_or_default(), ex)
+            }).collect();
+
+        match sort {
+            1 => rows.sort_by(|a, b| a.2.cmp(&b.2)),
+            2 => rows.sort_by(|a, b| a.4.cmp(&b.4)),
+            3 => rows.sort_by(|a, b| a.3.cmp(&b.3)),
+            4 => rows.sort_by(|a, b| (a.5.0 * a.5.1).cmp(&(b.5.0 * b.5.1))),
+            5 => rows.sort_by(|a, b| a.6.cmp(&b.6)),
+            6 => rows.sort_by(|a, b| camera_label(&a.7).cmp(&camera_label(&b.7))),
+            8 => rows.sort_by(|a, b| a.7.iso.cmp(&b.7.iso)),
+            9 => rows.sort_by(|a, b| a.7.f_number.partial_cmp(&b.7.f_number).unwrap_or(std::cmp::Ordering::Equal)),
+            10 => rows.sort_by(|a, b| a.7.exposure.partial_cmp(&b.7.exposure).unwrap_or(std::cmp::Ordering::Equal)),
+            11 => rows.sort_by(|a, b| a.7.focal.partial_cmp(&b.7.focal).unwrap_or(std::cmp::Ordering::Equal)),
+            _ => rows.sort_by(|a, b| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase())),
+        }
+        if !asc { rows.reverse(); }
+
         egui::ScrollArea::vertical()
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
             .show(ui, |ui| {
-                egui::Grid::new("detail_rows").striped(true).num_columns(6).spacing([18.0, 3.0]).show(ui, |ui| {
+                egui::Grid::new("detail_rows").striped(true).num_columns(12).spacing([18.0, 3.0]).show(ui, |ui| {
                     for d in &self.dirs {
                         let name = d.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                         if ui.selectable_label(false, format!("[dir]  {}", name)).clicked() {
                             goto = Some(d.clone());
                         }
-                        if cols[1] { ui.label(""); }
-                        if cols[2] { ui.label(egui::RichText::new("folder").color(weak_col)); }
-                        if cols[3] { ui.label(""); }
-                        if cols[4] { ui.label(""); }
-                        if cols[5] { ui.label(""); }
+                        for col in 1..12 { if cols[col] { ui.label(""); } }
                         ui.end_row();
                     }
-                    let mut rows: Vec<(usize, String, u64, u64, String, (u32, u32), String)> = self.thumbs.iter().enumerate()
-                        .map(|(i, t)| {
-                            let name = t.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                            let ext = t.path.extension().map(|e| e.to_string_lossy().to_ascii_uppercase()).unwrap_or_default();
-                            let key = name.to_ascii_lowercase();
-                            (i, name, t.bytes, t.modified, ext, t.dims, descs.get(&key).cloned().unwrap_or_default())
-                        }).collect();
-                    match sort {
-                        1 => rows.sort_by(|a, b| a.2.cmp(&b.2)),
-                        2 => rows.sort_by(|a, b| a.4.cmp(&b.4)),
-                        3 => rows.sort_by(|a, b| a.3.cmp(&b.3)),
-                        4 => rows.sort_by(|a, b| (a.5.0 * a.5.1).cmp(&(b.5.0 * b.5.1))),
-                        5 => rows.sort_by(|a, b| a.6.cmp(&b.6)),
-                        _ => rows.sort_by(|a, b| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase())),
-                    }
-                    if !asc { rows.reverse(); }
-                    for (i, name, bytes, modified, ext, dims, desc) in rows {
-                        let sel = is_sel_now(i, &self.sel_set, self.selected);
-                        let resp = ui.selectable_label(sel, name);
+                    for (i, name, bytes, modified, ext, dims, desc, ex) in &rows {
+                        let sel = is_sel_now(*i, &self.sel_set, self.selected);
+                        let resp = ui.selectable_label(sel, name.clone());
                         if resp.clicked() {
                             let mods = ui.input(|ii| ii.modifiers);
                             if mods.command {
-                                if self.sel_set.contains(&i) { self.sel_set.remove(&i); } else { self.sel_set.insert(i); }
+                                if self.sel_set.contains(i) { self.sel_set.remove(i); } else { self.sel_set.insert(*i); }
                             } else {
                                 self.sel_set.clear();
-                                self.sel_set.insert(i);
+                                self.sel_set.insert(*i);
                             }
-                            self.selected = Some(i);
+                            self.selected = Some(*i);
                         }
-                        if resp.double_clicked() { open_img = Some(i); }
+                        if resp.double_clicked() { open_img = Some(*i); }
                         if cols[1] { ui.label(format!("{} KB", (bytes / 1024).max(1))); }
                         if cols[2] { ui.label(egui::RichText::new(ext).color(weak_col)); }
-                        if cols[3] { ui.label(egui::RichText::new(fmt_time(modified)).color(weak_col)); }
+                        if cols[3] { ui.label(egui::RichText::new(fmt_time(*modified)).color(weak_col)); }
                         if cols[4] {
                             ui.label(egui::RichText::new(format!("{}x{}x24b", dims.0, dims.1))
                                 .color(if dims.0 == 0 { weak_col } else { text_col }));
                         }
                         if cols[5] { ui.label(egui::RichText::new(desc).color(weak_col)); }
+                        if cols[6] { ui.label(egui::RichText::new(camera_label(ex)).color(text_col)); }
+                        if cols[7] { ui.label(egui::RichText::new(if ex.lens.is_empty() { String::new() } else { ex.lens.clone() }).color(weak_col)); }
+                        if cols[8] { ui.label(egui::RichText::new(if ex.iso > 0 { ex.iso.to_string() } else { String::new() }).color(weak_col)); }
+                        if cols[9] { ui.label(egui::RichText::new(fmt_aperture(ex)).color(weak_col)); }
+                        if cols[10] { ui.label(egui::RichText::new(fmt_shutter(ex)).color(weak_col)); }
+                        if cols[11] { ui.label(egui::RichText::new(fmt_focal(ex)).color(weak_col)); }
                         ui.end_row();
                     }
                 });
@@ -1943,11 +2046,13 @@ impl eframe::App for App {
             if self.preview_for != Some(i) {
                 self.start_preview(i);
             }
+            self.prefetch_around(i);
         } else {
             self.preview_for = None;
             self.preview_tex = None;
         }
         self.drain_preview(ctx);
+        self.drain_prefetch(ctx);
 
         if self.view_mode {
             if let Some(i) = self.selected {
@@ -2572,6 +2677,35 @@ fn software_gl_beside_exe() -> bool {
 }
 
 /// yyyy-mm-dd hh:mm from a unix timestamp, without pulling in a date crate.
+fn camera_label(e: &legacy::exif::Summary) -> String {
+    if e.model.is_empty() { return e.make.clone(); }
+    if !e.make.is_empty() && !e.model.to_ascii_uppercase().starts_with(&e.make.to_ascii_uppercase()) {
+        format!("{} {}", e.make, e.model)
+    } else {
+        e.model.clone()
+    }
+}
+
+fn fmt_aperture(e: &legacy::exif::Summary) -> String {
+    if e.f_number > 0.0 { format!("f/{:.1}", e.f_number) } else { String::new() }
+}
+
+fn fmt_shutter(e: &legacy::exif::Summary) -> String {
+    if e.exposure <= 0.0 { return String::new(); }
+    if e.exposure >= 1.0 {
+        format!("{:.1}s", e.exposure)
+    } else if e.exposure >= 0.0005 {
+        format!("1/{}", (1.0_f64 / e.exposure).round() as u32)
+    } else {
+        // 1/8000 and faster read better as milliseconds
+        format!("{:.1} ms", e.exposure * 1000.0)
+    }
+}
+
+fn fmt_focal(e: &legacy::exif::Summary) -> String {
+    if e.focal > 0.0 { format!("{:.0} mm", e.focal) } else { String::new() }
+}
+
 fn fmt_time(secs: u64) -> String {
     if secs == 0 { return String::new(); }
     let days = (secs / 86_400) as i64;

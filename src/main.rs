@@ -26,6 +26,8 @@ mod lightbox;
 const EXTS: &[&str] = &[
     "jpg","jpeg","png","gif","bmp","tif","tiff","webp","ico","tga","qoi","pnm",
     "pcx","dib","dcx","psd","rle",
+    "cr2","cr3","crw","nef","nrw","arw","srf","sr2","dng","orf","rw2","raf","pef",
+    "srw","mrw","3fr","erf","mef","mos","x3f","raw",
 ];
 
 fn is_image(p: &Path) -> bool {
@@ -155,6 +157,17 @@ fn cmd_info(file: &Path) -> Result<(), String> {
     let size = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
     println!("{}", file.display());
     println!("  {}x{}   {} bytes   decoded in {:.2} ms", w, h, size, ms);
+    // camera facts, when the file records them
+    let e = legacy::exif::summary_from_path(file);
+    if !e.make.is_empty() || !e.model.is_empty() || e.iso > 0 {
+        println!("  camera : {} {}", e.make, e.model);
+        if !e.lens.is_empty() { println!("  lens   : {}", e.lens); }
+        if e.iso > 0 { println!("  iso    : {}", e.iso); }
+        if e.f_number > 0.0 { println!("  aperture: f/{:.1}", e.f_number); }
+        if e.exposure > 0.0 { println!("  shutter: {}s", e.exposure); }
+        if e.focal > 0.0 { println!("  focal  : {:.0} mm", e.focal); }
+        if !e.date.is_empty() { println!("  taken  : {}", e.date); }
+    }
     Ok(())
 }
 

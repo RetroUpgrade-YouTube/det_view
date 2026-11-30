@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.0.8 - 2026-11-30
+
+### Added
+- **Camera columns in the details view**: Camera, Lens, ISO, Aperture, Shutter and
+  Focal, read from EXIF of both JPEG and TIFF-based raw files, sortable, off by default
+  and enabled from the `columns` menu.
+- **Pre-loading**: the two images either side of the current one are decoded in the
+  background, so stepping through a shoot in full screen shows the picture instead of
+  "loading" - the effect that made the classic viewer feel instant.
+- `det_view.exe info` now prints the camera block as well.
+
+### Fixed
+- **RAW files did not appear in the browser at all.** The decoders handled them and the
+  command line could open them, but the file-list filter did not include the raw
+  extensions, so a folder of NEFs showed zero images.
+- EXIF dates are shown as `2026-11-30 15:29` instead of `2026:11:30 15:29:33`, and very
+  fast shutters read as milliseconds rather than `1/1600`.
+
 ## 1.0.7 - 2026-11-30
 
 ### Added
