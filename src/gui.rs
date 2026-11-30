@@ -22,6 +22,9 @@ mod gallery;
 #[path = "lightbox.rs"]
 mod lightbox;
 
+#[path = "settings.rs"]
+mod settings;
+
 const THUMB_MAX: u32 = 512;
 
 const EXTS: &[&str] = &[
@@ -43,6 +46,7 @@ struct Job {
 
 struct Thumb {
     path: PathBuf,
+    modified: u64,
     tex: Option<egui::TextureHandle>,
     dims: (u32, u32),
     failed: bool,
@@ -76,6 +80,23 @@ struct App {
     lv: levels::Params,
     lb_open: bool,
     lb_sel: std::collections::BTreeSet<usize>,
+    dir_edit: Option<(PathBuf, String)>,
+    view_list: bool,
+    cols: [bool; 6],
+    list_sort: u8,
+    list_asc: bool,
+    saved_snapshot: String,
+    last_save: Instant,
+    title_for: Option<PathBuf>,
+    dir_edit_focus: bool,
+    sheet_cell: u32,
+    sheet_cols: u32,
+    sheet_per: usize,
+    sheet_name: String,
+    sheet_dir: String,
+    bg_task: Option<std::sync::mpsc::Receiver<(String, Option<PathBuf>)>>,
+    bg_label: String,
+    last_out: Option<PathBuf>,
     lb_template: String,
     lb_order: Vec<String>,
     ok_pending: bool,
@@ -155,6 +176,23 @@ impl App {
             lb_open: std::env::var("DET_VIEW_LIGHTBOX").or_else(|_| std::env::var("ACDVIEW_LIGHTBOX")).is_ok(), // test hook (ours)
             lb_template: lightbox::DEFAULT_TEMPLATE.to_string(),
             lb_sel: std::collections::BTreeSet::new(),
+            dir_edit: None,
+            view_list: false,
+            cols: [true, true, true, true, true, true],
+            list_sort: 0,
+            list_asc: true,
+            saved_snapshot: String::new(),
+            last_save: Instant::now(),
+            title_for: None,
+            dir_edit_focus: false,
+            sheet_cell: 200,
+            sheet_cols: 5,
+            sheet_per: 0,
+            sheet_name: "sheet_###.png".to_string(),
+            sheet_dir: String::new(),
+            bg_task: None,
+            bg_label: String::new(),
+            last_out: None,
             lb_order: Vec::new(),
             ok_pending: false,
             theme_mode: 0,
@@ -216,6 +254,8 @@ impl App {
                 }
             }
         }
+        app.apply_settings();
+
         // --theme dark|light|grey|auto for screenshots and for people who want to pin it
         {
             let mut it = std::env::args();
@@ -318,9 +358,15 @@ impl App {
 
         self.thumbs = files
             .iter()
-            .map(|p| Thumb {
-                bytes: std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0),
-                path: p.clone(), tex: None, dims: (0, 0), failed: false,
+            .map(|p| {
+                let md = std::fs::metadata(&p).ok();
+                Thumb {
+                    bytes: md.as_ref().map(|m| m.len()).unwrap_or(0),
+                    modified: md.as_ref().and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs()).unwrap_or(0),
+                    path: p.clone(), tex: None, dims: (0, 0), failed: false,
+                }
             })
             .collect();
 
@@ -553,12 +599,28 @@ impl App {
     }
 
     fn do_flip_sel(&mut self, vertical: bool) {
-        let Some(p) = self.sel_path() else { return };
-        let r = legacy::load_any(&p).and_then(|img| { flip::apply(&img, vertical).save(&p).map_err(|e| e.to_string())?; Ok(()) });
-        match r {
-            Ok(()) => { self.status = format!("mirrored {}", p.file_name().unwrap_or_default().to_string_lossy()); self.preview_cache.remove(&p); self.preview_for = None; self.lv_dirty = true; let root = self.root.clone(); self.scan(root); }
-            Err(e) => self.status = format!("mirror failed: {e}"),
+        // every selected image, not just the first one (Detlef)
+        let paths = self.sel_paths();
+        if paths.is_empty() { return; }
+        let (mut done, mut failed) = (0usize, 0usize);
+        let mut last_err = String::new();
+        for p in &paths {
+            match legacy::load_any(p).and_then(|img| {
+                flip::apply(&img, vertical).save(p).map_err(|e| e.to_string())
+            }) {
+                Ok(()) => { done += 1; self.preview_cache.remove(p); }
+                Err(e) => { failed += 1; last_err = e; }
+            }
         }
+        self.preview_for = None;
+        self.lv_dirty = true;
+        self.status = if failed == 0 {
+            format!("{} {} image(s)", if vertical { "flipped" } else { "mirrored" }, done)
+        } else {
+            format!("{} done, {} failed: {}", done, failed, last_err)
+        };
+        let root = self.root.clone();
+        self.scan(root);
     }
 
     fn do_levels_apply(&mut self) {
@@ -582,44 +644,254 @@ impl App {
         v
     }
 
-    fn do_sheet(&mut self) {
-        let files = self.action_files();
-        if files.is_empty() { self.status = "nothing to sheet".into(); return; }
-        let cells: Vec<(image::ImageBuffer<image::Rgb<u8>, Vec<u8>>, u32, u32)> = files.iter().filter_map(|p| {
-            let img = legacy::load_any(p).ok()?;
-            Some((img.to_rgb8().clone(), img.width(), img.height()))
-        }).collect();
-        if cells.is_empty() { self.status = "nothing decodable".into(); return; }
-        let out = sheet::render(&cells, sheet::DEFAULT_COLUMNS, sheet::DEFAULT_CELL);
-        let dst = self.root.join("ImageMap.png"); // name mirrors the original plugin's own output naming
-        match image::DynamicImage::ImageRgb8(out).save(&dst) {
-            Ok(()) => self.status = format!("sheet -> {} ({} imgs)", "ImageMap.png", cells.len()),
-            Err(e) => self.status = format!("sheet failed: {e}"),
+    /// Contact sheet with options (size, columns, images per sheet, file name with a
+    /// counter, output folder). Runs on a worker thread: on a small machine the old
+    /// version froze the window with no feedback.
+    /// Everything worth remembering between runs.
+    fn settings_map(&self) -> std::collections::HashMap<String, String> {
+        let mut m = std::collections::HashMap::new();
+        m.insert("theme".to_string(), self.theme_mode.to_string());
+        m.insert("thumb_px".to_string(), format!("{:.0}", self.thumb_px));
+        m.insert("show_left".to_string(), (self.show_left as u8).to_string());
+        m.insert("show_right".to_string(), (self.show_right as u8).to_string());
+        m.insert("show_labels".to_string(), (self.show_labels as u8).to_string());
+        m.insert("show_system".to_string(), (self.show_system as u8).to_string());
+        m.insert("fit".to_string(), (self.fit as u8).to_string());
+        m.insert("slide_secs".to_string(), format!("{:.1}", self.slide_secs));
+        m.insert("sheet_cell".to_string(), self.sheet_cell.to_string());
+        m.insert("sheet_cols".to_string(), self.sheet_cols.to_string());
+        m.insert("sheet_per".to_string(), self.sheet_per.to_string());
+        m.insert("sheet_name".to_string(), self.sheet_name.clone());
+        m.insert("sheet_dir".to_string(), self.sheet_dir.clone());
+        m.insert("rename_tpl".to_string(), self.rename_tpl.clone());
+        m.insert("rename_start".to_string(), self.rename_start.to_string());
+        m.insert("lb_template".to_string(), self.lb_template.clone());
+        m.insert("view_list".to_string(), (self.view_list as u8).to_string());
+        m.insert("cols".to_string(), self.cols.iter().map(|c| if *c { "1" } else { "0" }).collect::<String>());
+        m.insert("list_sort".to_string(), self.list_sort.to_string());
+        m
+    }
+
+    /// Restore the saved layout. Called before command line flags, so an explicit
+    /// --theme or --gallery on the command line still wins.
+    fn apply_settings(&mut self) {
+        let m = settings::load();
+        if m.is_empty() { return; }
+        let num = |k: &str| m.get(k).and_then(|v| v.parse::<u32>().ok());
+        if let Some(v) = num("theme") { self.theme_mode = v as u8; }
+        if let Some(v) = num("thumb_px") { self.thumb_px = v as f32; }
+        if let Some(v) = num("show_left") { self.show_left = v == 1; }
+        if let Some(v) = num("show_right") { self.show_right = v == 1; }
+        if let Some(v) = num("show_labels") { self.show_labels = v == 1; }
+        if let Some(v) = num("show_system") { self.show_system = v == 1; }
+        if let Some(v) = num("fit") { self.fit = v == 1; }
+        if let Some(v) = m.get("slide_secs").and_then(|v| v.parse::<f32>().ok()) { self.slide_secs = v; }
+        if let Some(v) = num("sheet_cell") { self.sheet_cell = v; }
+        if let Some(v) = num("sheet_cols") { self.sheet_cols = v; }
+        if let Some(v) = num("sheet_per") { self.sheet_per = v as usize; }
+        if let Some(v) = m.get("sheet_name") { self.sheet_name = v.clone(); }
+        if let Some(v) = m.get("sheet_dir") { self.sheet_dir = v.clone(); }
+        if let Some(v) = m.get("rename_tpl") { self.rename_tpl = v.clone(); }
+        if let Some(v) = num("rename_start") { self.rename_start = v; }
+        if let Some(v) = m.get("lb_template") { self.lb_template = v.clone(); }
+        if let Some(v) = num("view_list") { self.view_list = v == 1; }
+        if let Some(v) = m.get("cols") {
+            let flags: Vec<char> = v.chars().collect();
+            for (i, slot) in self.cols.iter_mut().enumerate() {
+                if let Some(c) = flags.get(i) { *slot = *c == '1'; }
+            }
+        }
+        if let Some(v) = num("list_sort") { self.list_sort = v as u8; }
+        self.saved_snapshot = format!("{:?}", {
+            let mut v: Vec<(String, String)> = self.settings_map().into_iter().collect();
+            v.sort();
+            v
+        });
+    }
+
+    /// Save as you go: anything that changed is written within a second.
+    fn save_settings_if_changed(&mut self) {
+        let map = self.settings_map();
+        let mut sorted: Vec<(String, String)> = map.clone().into_iter().collect();
+        sorted.sort();
+        let snap = format!("{:?}", sorted);
+        if snap != self.saved_snapshot && self.last_save.elapsed() > std::time::Duration::from_millis(800) {
+            settings::save(&map);
+            self.saved_snapshot = snap;
+            self.last_save = Instant::now();
         }
     }
 
+    /// Details view: folders and images as sortable rows, with optional columns for
+    /// type, modified time, image properties and description.
+    fn render_list(&mut self, ui: &mut egui::Ui) {
+        let text_col = ui.visuals().text_color();
+        let weak_col = ui.visuals().weak_text_color();
+        // column order: 0 Name 1 Size 2 Type 3 Modified 4 Properties 5 Description
+        let headers = [(0u8, "Name"), (1, "Size"), (2, "Type"), (3, "Modified"), (4, "Image properties"), (5, "Description")];
+        let mut new_sort: Option<u8> = None;
+        ui.horizontal(|ui| {
+            for (col, label) in headers {
+                if col != 0 && !self.cols[col as usize] { continue; }
+                let arrow = if self.list_sort == col { if self.list_asc { "  ^" } else { "  v" } } else { "" };
+                if ui.button(format!("{}{}", label, arrow)).clicked() { new_sort = Some(col); }
+            }
+            ui.menu_button("columns", |ui| {
+                for (col, label) in headers {
+                    if col == 0 { continue; }
+                    ui.checkbox(&mut self.cols[col as usize], label);
+                }
+            });
+        });
+        ui.separator();
+        if let Some(col) = new_sort {
+            if self.list_sort == col { self.list_asc = !self.list_asc; } else { self.list_sort = col; self.list_asc = true; }
+        }
+        let mut goto: Option<PathBuf> = None;
+        let mut open_img: Option<usize> = None;
+        let sort = self.list_sort;
+        let asc = self.list_asc;
+        let descs = self.descripts.clone();
+        let cols = self.cols;
+        egui::ScrollArea::vertical()
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .show(ui, |ui| {
+                egui::Grid::new("detail_rows").striped(true).num_columns(6).spacing([18.0, 3.0]).show(ui, |ui| {
+                    for d in &self.dirs {
+                        let name = d.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                        if ui.selectable_label(false, format!("[dir]  {}", name)).clicked() {
+                            goto = Some(d.clone());
+                        }
+                        if cols[1] { ui.label(""); }
+                        if cols[2] { ui.label(egui::RichText::new("folder").color(weak_col)); }
+                        if cols[3] { ui.label(""); }
+                        if cols[4] { ui.label(""); }
+                        if cols[5] { ui.label(""); }
+                        ui.end_row();
+                    }
+                    let mut rows: Vec<(usize, String, u64, u64, String, (u32, u32), String)> = self.thumbs.iter().enumerate()
+                        .map(|(i, t)| {
+                            let name = t.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                            let ext = t.path.extension().map(|e| e.to_string_lossy().to_ascii_uppercase()).unwrap_or_default();
+                            let key = name.to_ascii_lowercase();
+                            (i, name, t.bytes, t.modified, ext, t.dims, descs.get(&key).cloned().unwrap_or_default())
+                        }).collect();
+                    match sort {
+                        1 => rows.sort_by(|a, b| a.2.cmp(&b.2)),
+                        2 => rows.sort_by(|a, b| a.4.cmp(&b.4)),
+                        3 => rows.sort_by(|a, b| a.3.cmp(&b.3)),
+                        4 => rows.sort_by(|a, b| (a.5.0 * a.5.1).cmp(&(b.5.0 * b.5.1))),
+                        5 => rows.sort_by(|a, b| a.6.cmp(&b.6)),
+                        _ => rows.sort_by(|a, b| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase())),
+                    }
+                    if !asc { rows.reverse(); }
+                    for (i, name, bytes, modified, ext, dims, desc) in rows {
+                        let sel = is_sel_now(i, &self.sel_set, self.selected);
+                        let resp = ui.selectable_label(sel, name);
+                        if resp.clicked() {
+                            let mods = ui.input(|ii| ii.modifiers);
+                            if mods.command {
+                                if self.sel_set.contains(&i) { self.sel_set.remove(&i); } else { self.sel_set.insert(i); }
+                            } else {
+                                self.sel_set.clear();
+                                self.sel_set.insert(i);
+                            }
+                            self.selected = Some(i);
+                        }
+                        if resp.double_clicked() { open_img = Some(i); }
+                        if cols[1] { ui.label(format!("{} KB", (bytes / 1024).max(1))); }
+                        if cols[2] { ui.label(egui::RichText::new(ext).color(weak_col)); }
+                        if cols[3] { ui.label(egui::RichText::new(fmt_time(modified)).color(weak_col)); }
+                        if cols[4] {
+                            ui.label(egui::RichText::new(format!("{}x{}x24b", dims.0, dims.1))
+                                .color(if dims.0 == 0 { weak_col } else { text_col }));
+                        }
+                        if cols[5] { ui.label(egui::RichText::new(desc).color(weak_col)); }
+                        ui.end_row();
+                    }
+                });
+            });
+        if let Some(i) = open_img {
+            self.selected = Some(i);
+            self.view_mode = true;
+            self.full_screen = true;
+        }
+        if let Some(p) = goto { self.scan(p); }
+    }
+
+    fn do_sheet(&mut self) {
+        let files = self.action_files();
+        if files.is_empty() { self.status = "nothing to put on a sheet".into(); return; }
+        let cell = self.sheet_cell.clamp(48, 1024);
+        let cols = self.sheet_cols.clamp(1, 20);
+        let per = if self.sheet_per == 0 { files.len().max(1) } else { self.sheet_per.max(1) };
+        let dir = if self.sheet_dir.trim().is_empty() {
+            self.root.clone()
+        } else {
+            std::path::PathBuf::from(self.sheet_dir.trim())
+        };
+        let pattern = self.sheet_name.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.bg_label = format!("building contact sheet(s) from {} images...", files.len());
+        std::thread::spawn(move || {
+            let _ = std::fs::create_dir_all(&dir);
+            let mut made: Vec<std::path::PathBuf> = Vec::new();
+            for (n, chunk) in files.chunks(per).enumerate() {
+                let cells: Vec<(image::ImageBuffer<image::Rgb<u8>, Vec<u8>>, u32, u32)> = chunk.iter().filter_map(|p| {
+                    let img = legacy::load_any(p).ok()?;
+                    Some((img.to_rgb8().clone(), img.width(), img.height()))
+                }).collect();
+                if cells.is_empty() { continue; }
+                let out = sheet::render(&cells, cols, cell);
+                // a run of # becomes the sheet number: sheet_###.png -> sheet_001.png
+                let name = lightbox::apply_template("", &pattern, n, 1);
+                let dst = dir.join(&name);
+                if image::DynamicImage::ImageRgb8(out).save(&dst).is_ok() { made.push(dst); }
+            }
+            let msg = if made.is_empty() {
+                "contact sheet: nothing could be written".to_string()
+            } else if made.len() == 1 {
+                format!("contact sheet done -> {}", made[0].display())
+            } else {
+                format!("contact sheet done: {} sheets in {}", made.len(), dir.display())
+            };
+            let _ = tx.send((msg, made.into_iter().next()));
+        });
+        self.bg_task = Some(rx);
+    }
+
+    /// HTML gallery on a worker thread with a completion message naming the page.
     fn do_gallery(&mut self) {
         let files = self.action_files();
-        if files.is_empty() { self.status = "nothing to gallery".into(); return; }
+        if files.is_empty() { self.status = "nothing to put in a gallery".into(); return; }
         let page_dir = self.root.clone();
-        let thumbs = page_dir.join("thumbs");
-        if std::fs::create_dir_all(&thumbs).is_err() { self.status = "gallery: cannot make thumbs folder".into(); return; }
-        let mut entries: Vec<(String, String)> = Vec::new();
-        for p in &files {
-            let img = match legacy::load_any(p) { Ok(i) => i, Err(_) => continue };
-            let (fw, fh) = sheet::fit_size(img.width(), img.height(), sheet::DEFAULT_CELL);
-            let fit = image::imageops::resize(&img.to_rgb8().clone(), fw, fh, image::imageops::FilterType::Nearest);
-            let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
-            let stem = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
-            if fit.save(thumbs.join(format!("{}.png", stem))).is_err() { continue; }
-            entries.push((name, format!("thumbs/{}.png", stem)));
-        }
-        let html = gallery::render(&entries, sheet::DEFAULT_COLUMNS as usize, "", "");
-        let dst = page_dir.join("ImageMap.htm"); // the original plugin's own output name
-        match std::fs::write(&dst, html) {
-            Ok(()) => self.status = format!("gallery -> {} ({} imgs)", "ImageMap.htm", entries.len()),
-            Err(e) => self.status = format!("gallery failed: {e}"),
-        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.bg_label = format!("building HTML gallery from {} images...", files.len());
+        std::thread::spawn(move || {
+            let thumbs = page_dir.join("thumbs");
+            let dst = page_dir.join("ImageMap.htm");
+            if std::fs::create_dir_all(&thumbs).is_err() {
+                let _ = tx.send(("HTML gallery: cannot create the thumbs folder".to_string(), None));
+                return;
+            }
+            let mut entries: Vec<(String, String)> = Vec::new();
+            for p in &files {
+                let img = match legacy::load_any(p) { Ok(i) => i, Err(_) => continue };
+                let (fw, fh) = sheet::fit_size(img.width(), img.height(), sheet::DEFAULT_CELL);
+                let fit = image::imageops::resize(&img.to_rgb8(), fw, fh, image::imageops::FilterType::Nearest);
+                let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+                let stem = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
+                if fit.save(thumbs.join(format!("{}.png", stem))).is_err() { continue; }
+                entries.push((name, format!("thumbs/{}.png", stem)));
+            }
+            let html = gallery::render(&entries, sheet::DEFAULT_COLUMNS as usize, "", "");
+            let msg = match std::fs::write(&dst, html) {
+                Ok(()) => format!("HTML gallery done: {} images -> {}", entries.len(), dst.display()),
+                Err(e) => format!("HTML gallery failed: {e}"),
+            };
+            let _ = tx.send((msg, Some(dst)));
+        });
+        self.bg_task = Some(rx);
     }
 
     fn batch_convert(&mut self) {
@@ -687,10 +959,12 @@ enum Act {
     CopyTo, MoveTo, Rename, Describe, Props,
     NewFolder, Refresh, Thumb(u32), Options,
     Sheet, Gallery, Lightbox, Levels, Plugins, CacheStats,
-    About, Exit, AutoRefresh, Associate,
+    About, Exit, AutoRefresh, Associate, OpenFolder,
 }
 
 enum Dlg {
+    OpenFolder(String),
+    SheetOptions,
     RenameSeries,
     Rename(String),
     CopyTo(String),
@@ -766,6 +1040,11 @@ impl App {
                     self.dlg = Some(Dlg::Describe(cur));
                 }
             }
+            Act::OpenFolder => {
+                // "Open" should mean open a folder - Open and Preview were the same
+                // thing before (Detlef)
+                self.dlg = Some(Dlg::OpenFolder(self.root.display().to_string()));
+            }
             Act::Props => {
                 if let Some(p) = self.sel_path() {
                     let md = std::fs::metadata(&p).ok();
@@ -782,7 +1061,14 @@ impl App {
             Act::NewFolder => {
                 let dir = self.unique_dir("New Folder");
                 match std::fs::create_dir(&dir) {
-                    Ok(()) => { self.status = format!("created {}", dir.display()); let root = self.root.clone(); self.scan(root); }
+                    Ok(()) => {
+                        self.status = format!("created {} - type the name, Enter to keep, Esc to cancel", dir.display());
+                        let root = self.root.clone();
+                        self.scan(root);
+                        // "set the cursor on the name so it can be renamed easily" (Detlef)
+                        self.dir_edit = Some((dir, "New Folder".to_string()));
+                        self.dir_edit_focus = true;
+                    }
                     Err(e) => self.status = format!("new folder failed: {e}"),
                 }
             }
@@ -839,6 +1125,10 @@ impl App {
 
     /// Dialog windows: rename, copy/move to, describe, delete confirm, options.
     fn show_dialogs(&mut self, ctx: &egui::Context) {
+        if matches!(self.dlg, Some(Dlg::SheetOptions)) {
+            self.show_sheet_dialog(ctx);
+            return;
+        }
         if matches!(self.dlg, Some(Dlg::RenameSeries)) {
             self.show_rename_series(ctx);
             return;
@@ -848,12 +1138,14 @@ impl App {
             let mut cancel = false;
             let mut commit = false;
             let mut buf = match &d {
-                Dlg::Rename(s) | Dlg::CopyTo(s) | Dlg::MoveTo(s) | Dlg::Describe(s) => s.clone(),
-                Dlg::ConfirmDelete | Dlg::RenameSeries => String::new(),
+                Dlg::Rename(s) | Dlg::CopyTo(s) | Dlg::MoveTo(s) | Dlg::Describe(s) | Dlg::OpenFolder(s) => s.clone(),
+                Dlg::ConfirmDelete | Dlg::RenameSeries | Dlg::SheetOptions => String::new(),
             };
             let title = match &d {
                 Dlg::RenameSeries => "Rename series",
+                Dlg::SheetOptions => "Contact sheet",
                 Dlg::Rename(_) => "Rename",
+                Dlg::OpenFolder(_) => "Open folder",
                 Dlg::CopyTo(_) => "Copy To...",
                 Dlg::MoveTo(_) => "Move To...",
                 Dlg::Describe(_) => "Describe...",
@@ -865,6 +1157,14 @@ impl App {
                         let n = self.sel_path().map(|p| p.file_name().unwrap_or_default().to_string_lossy().to_string()).unwrap_or_default();
                         ui.label(format!("Delete {} permanently?", n));
                         ui.label(egui::RichText::new("(the original uses the recycle bin; this does not)").small().weak());
+                    }
+                    Dlg::OpenFolder(_) => {
+                        let target = PathBuf::from(buf.trim());
+                        if target.is_dir() {
+                            self.scan(target);
+                        } else {
+                            self.status = format!("not a folder: {}", buf.trim());
+                        }
                     }
                     Dlg::CopyTo(_) | Dlg::MoveTo(_) => {
                         ui.label("target folder:");
@@ -879,6 +1179,8 @@ impl App {
                         ui.text_edit_singleline(&mut buf);
                     }
                     Dlg::RenameSeries => {}
+                    Dlg::SheetOptions => {}
+                    Dlg::OpenFolder(_) => {}
                 }
                 ui.horizontal(|ui| {
                     let ok = ui.button("OK").clicked();
@@ -889,6 +1191,14 @@ impl App {
             if cancel { keep = false; }
             if commit {
                 match d {
+                    Dlg::OpenFolder(_) => {
+                        let target = PathBuf::from(buf.trim());
+                        if target.is_dir() {
+                            self.scan(target);
+                        } else {
+                            self.status = format!("not a folder: {}", buf.trim());
+                        }
+                    }
                     Dlg::ConfirmDelete => {
                         if let Some(p) = self.sel_path() {
                             match std::fs::remove_file(&p) {
@@ -921,6 +1231,7 @@ impl App {
                         }
                     }
                     Dlg::RenameSeries => {}
+                    Dlg::SheetOptions => {}
                     Dlg::Describe(_) => {
                         if let Some(src) = self.sel_path() {
                             let key = src.file_name().map(|f| f.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
@@ -982,6 +1293,49 @@ impl App {
     }
 
     /// Rename a whole selection with a running number - the original's "Rename series".
+    /// Contact sheet options: thumbnail size, columns, images per sheet, file name
+    /// (with a # counter) and output folder.
+    fn show_sheet_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        let mut ok = false;
+        let mut cancel = false;
+        let total = self.action_files().len();
+        egui::Window::new("Contact sheet").collapsible(false).resizable(false)
+            .default_pos([220.0, 140.0]).open(&mut open).show(ctx, |ui| {
+                ui.label(format!("{} images in this folder.", total));
+                egui::Grid::new("sheet_opts").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                    ui.label("Thumbnail size");
+                    ui.add(egui::DragValue::new(&mut self.sheet_cell).speed(4.0).range(48..=1024).suffix(" px"));
+                    ui.end_row();
+                    ui.label("Columns");
+                    ui.add(egui::DragValue::new(&mut self.sheet_cols).speed(0.2).range(1..=20));
+                    ui.end_row();
+                    ui.label("Images per sheet");
+                    ui.add(egui::DragValue::new(&mut self.sheet_per).speed(1.0).range(0..=5000));
+                    ui.end_row();
+                    ui.label("File name");
+                    ui.text_edit_singleline(&mut self.sheet_name);
+                    ui.end_row();
+                    ui.label("Folder");
+                    ui.text_edit_singleline(&mut self.sheet_dir);
+                    ui.end_row();
+                });
+                ui.label(egui::RichText::new("A run of # becomes the sheet number: sheet_###.png gives sheet_001.png, sheet_002.png ...").weak());
+                ui.label(egui::RichText::new("Images per sheet 0 = everything on one sheet. Empty folder = beside the images.").weak());
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Build").clicked() { ok = true; }
+                    if ui.button("Cancel").clicked() { cancel = true; }
+                });
+            });
+        if ok {
+            self.dlg = None;
+            self.do_sheet();
+        } else if cancel || !open {
+            self.dlg = None;
+        }
+    }
+
     fn show_rename_series(&mut self, ctx: &egui::Context) {
         let names: Vec<String> = self.sel_paths().iter()
             .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
@@ -1059,7 +1413,7 @@ impl App {
         egui::menu::bar(ui, |ui| {
             ui.menu_button("File", |ui| {
                 if ui.button("New Folder").clicked() { act = Some(Act::NewFolder); ui.close_menu(); }
-                if ui.button("Open").clicked() { act = Some(Act::Open); ui.close_menu(); }
+                if ui.button("Open Folder...").clicked() { act = Some(Act::OpenFolder); ui.close_menu(); }
                 if ui.button("Preview").clicked() { act = Some(Act::Open); ui.close_menu(); }
                 ui.separator();
                 if ui.button("Properties...").clicked() { act = Some(Act::Props); ui.close_menu(); }
@@ -1084,6 +1438,10 @@ impl App {
                 if ui.button("Large Icons").clicked() { act = Some(Act::Thumb(192)); ui.close_menu(); }
                 if ui.button("Small Icons").clicked() { act = Some(Act::Thumb(72)); ui.close_menu(); }
                 ui.separator();
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.view_list, false, "Thumbnails");
+                    ui.selectable_value(&mut self.view_list, true, "Details");
+                });
                 ui.checkbox(&mut self.show_left, "Drives and folders pane");
                 ui.checkbox(&mut self.show_right, "Preview and adjustments pane");
                 ui.checkbox(&mut self.show_labels, "File size and dimensions under thumbnails");
@@ -1178,6 +1536,29 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.full_screen));
         }
         self.drain(ctx);
+
+        // current folder in the title bar
+        if self.title_for.as_ref() != Some(&self.root) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("DET_VIEW - {}", self.root.display())));
+            self.title_for = Some(self.root.clone());
+        }
+        self.save_settings_if_changed();
+
+        // collect finished background work (contact sheet / HTML gallery)
+        if let Some(rx) = &self.bg_task {
+            match rx.try_recv() {
+                Ok((msg, out)) => {
+                    self.status = msg;
+                    if out.is_some() { self.last_out = out; }
+                    self.bg_task = None;
+                    self.bg_label.clear();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(120));
+                }
+                Err(_) => { self.bg_task = None; self.bg_label.clear(); }
+            }
+        }
 
         // auto-refresh: notice files dropped into the folder while it is open
         if self.auto_refresh && self.last_poll.elapsed() > Duration::from_millis(900) {
@@ -1600,10 +1981,13 @@ impl eframe::App for App {
                 if ui.button("flip-v").clicked() && self.selected.is_some() {
                     self.do_flip_sel(true);
                 }
-                if ui.button("sheet").clicked() {
+                if ui.button("contact sheet").on_hover_text("size, columns, file name and folder are configurable").clicked() {
+                    self.dlg = Some(Dlg::SheetOptions);
+                }
+                if false && ui.button("sheet").clicked() {
                     self.do_sheet();
                 }
-                if ui.button("gallery").clicked() {
+                if ui.button("HTML gallery").on_hover_text("build ImageMap.htm plus a thumbs folder").clicked() {
                     self.do_gallery();
                 }
                 if ui.button("lightbox").clicked() {
@@ -1611,9 +1995,21 @@ impl eframe::App for App {
                     self.lb_sel.clear();
                     self.lb_open = true;
                 }
-                if !self.status.is_empty() {
+                if self.bg_task.is_some() {
+                    ui.separator();
+                    ui.spinner();
+                    ui.label(self.bg_label.clone());
+                } else if !self.status.is_empty() {
                     ui.separator();
                     ui.label(self.status.clone());
+                    // jump straight to what was just produced
+                    if let Some(out) = self.last_out.clone() {
+                        if out.exists() && ui.small_button("open").on_hover_text("show it in Explorer").clicked() {
+                            let _ = std::process::Command::new("explorer")
+                                .arg(format!("/select,{}", out.display()))
+                                .spawn();
+                        }
+                    }
                 }
             });
         });
@@ -1638,11 +2034,46 @@ impl eframe::App for App {
             egui::ScrollArea::vertical()
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                 .show(ui, |ui| {
-                for d in &self.dirs {
+                // clone the list so the inline rename can mutate self while iterating
+                for d in self.dirs.clone() {
                     let name = d.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                    if ui.selectable_label(false, name).clicked() {
+                    // an inline rename in progress replaces this row with a text field
+                    if let Some((edit_path, buf)) = &mut self.dir_edit {
+                        if edit_path == &d {
+                            let resp = ui.add(egui::TextEdit::singleline(buf).desired_width(150.0));
+                            if self.dir_edit_focus {
+                                resp.request_focus();
+                                self.dir_edit_focus = false;
+                            }
+                            let done = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                            if done || resp.lost_focus() && done {
+                                let target = d.with_file_name(buf.clone());
+                                match std::fs::rename(&d, &target) {
+                                    Ok(()) => { self.status = format!("renamed folder -> {}", buf); }
+                                    Err(e) => { self.status = format!("rename failed: {e}"); }
+                                }
+                                self.dir_edit = None;
+                                let root = self.root.clone();
+                                self.scan(root);
+                            } else if cancel {
+                                self.dir_edit = None;
+                            }
+                            continue;
+                        }
+                    }
+                    let resp = ui.selectable_label(false, name.clone());
+                    if resp.clicked() {
                         goto = Some(d.clone());
                     }
+                    resp.context_menu(|ui| {
+                        if ui.button("Open").clicked() { goto = Some(d.clone()); ui.close_menu(); }
+                        if ui.button("Rename").clicked() {
+                            self.dir_edit = Some((d.clone(), name.clone()));
+                            self.dir_edit_focus = true;
+                            ui.close_menu();
+                        }
+                    });
                 }
             });
             if let Some(p) = goto {
@@ -1779,6 +2210,10 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(egui::Frame::none().inner_margin(egui::Margin { left: 6.0, right: 0.0, top: 6.0, bottom: 0.0 }))
             .show(ctx, |ui| {
+            if self.view_list {
+                self.render_list(ui);
+                return;
+            }
             if self.thumbs.is_empty() {
                 ui.centered_and_justified(|ui| {
                     ui.label(egui::RichText::new(format!(
@@ -2009,6 +2444,26 @@ fn software_gl_beside_exe() -> bool {
         .and_then(|p| p.parent().map(|d| d.join("opengl32.dll")))
         .map(|p| p.is_file())
         .unwrap_or(false)
+}
+
+/// yyyy-mm-dd hh:mm from a unix timestamp, without pulling in a date crate.
+fn fmt_time(secs: u64) -> String {
+    if secs == 0 { return String::new(); }
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (hh, mm) = (rem / 3600, (rem % 3600) / 60);
+    // civil-from-days (Howard Hinnant's algorithm)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{:04}-{:02}-{:02} {:02}:{:02}", y, m, d, hh, mm)
 }
 
 fn main() -> eframe::Result<()> {

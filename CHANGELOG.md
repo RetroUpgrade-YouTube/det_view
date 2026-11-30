@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.0.6 - 2026-11-30
+
+### Added
+- **Details view**: the folder as a sortable list — Name, Size, Type, Modified,
+  Image properties and Description — with a column chooser and the same selection as
+  the thumbnail view, so culling survives switching between them.
+- **The layout is remembered.** Theme, thumbnail size, visible panes, label toggle,
+  system folders, fit mode, slide interval, contact sheet options, rename and lightbox
+  templates, view mode and columns are written to
+  `%APPDATA%\det_view\settings.txt` as you change them (at most once a second), not
+  only on exit.
+- **Current folder in the title bar.**
+- **Contact sheet options**: thumbnail size, columns, images per sheet, file name with
+  a `#` counter for several sheets, and output folder.
+- **Folder renaming**: a new folder puts the cursor straight into its name (Enter keeps,
+  Esc cancels), and folder rows have Rename on the right-click menu.
+
+### Fixed
+- **Mirror and flip-v only changed the first selected image**; they now act on the whole
+  selection and report how many succeeded.
+- **File > Open now opens a folder** (with a path dialog) instead of duplicating
+  File > Preview, which still opens the selected image.
+- **Contact sheet and HTML gallery froze the window with no feedback.** Both run on a
+  worker thread now, show a spinner with what they are doing, and finish with a message
+  naming the output file plus an `open` button that reveals it in Explorer. The gallery
+  button is also called "HTML gallery" instead of "gallery".
+
 ## 1.0.5 - 2026-11-30
 
 ### Fixed
