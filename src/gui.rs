@@ -82,6 +82,10 @@ struct App {
     lb_sel: std::collections::BTreeSet<usize>,
     dir_edit: Option<(PathBuf, String)>,
     view_list: bool,
+    conv_fmt: String,
+    conv_dir: String,
+    conv_overwrite: u8,
+    conv_remove: bool,
     cols: [bool; 6],
     list_sort: u8,
     list_asc: bool,
@@ -178,6 +182,10 @@ impl App {
             lb_sel: std::collections::BTreeSet::new(),
             dir_edit: None,
             view_list: false,
+            conv_fmt: "png".to_string(),
+            conv_dir: String::new(),
+            conv_overwrite: 0,
+            conv_remove: false,
             cols: [true, true, true, true, true, true],
             list_sort: 0,
             list_asc: true,
@@ -644,6 +652,59 @@ impl App {
         v
     }
 
+    /// Format conversion for the selection (or the whole folder when nothing is
+    /// selected). Runs on a worker thread: the old ACDSee dialog this mirrors could
+    /// sit on 200 files for a while.
+    fn do_convert(&mut self) {
+        let mut files = self.sel_paths();
+        if files.len() < 2 { files = self.action_files(); }
+        if files.is_empty() { self.status = "nothing to convert".into(); return; }
+        let fmt = self.conv_fmt.clone();
+        let dir = if self.conv_dir.trim().is_empty() { self.root.clone() } else { std::path::PathBuf::from(self.conv_dir.trim()) };
+        let overwrite = self.conv_overwrite;
+        let remove_orig = self.conv_remove;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.bg_label = format!("converting {} image(s) to {}...", files.len(), fmt.to_uppercase());
+        std::thread::spawn(move || {
+            let _ = std::fs::create_dir_all(&dir);
+            let image_fmt = match fmt.as_str() {
+                "jpg" | "jpeg" => image::ImageFormat::Jpeg,
+                "bmp" => image::ImageFormat::Bmp,
+                "gif" => image::ImageFormat::Gif,
+                "tif" | "tiff" => image::ImageFormat::Tiff,
+                "webp" => image::ImageFormat::WebP,
+                _ => image::ImageFormat::Png,
+            };
+            let (mut done, mut skipped, mut failed) = (0usize, 0usize, 0usize);
+            let mut first: Option<std::path::PathBuf> = None;
+            for src in &files {
+                let stem = src.file_stem().unwrap_or_default().to_string_lossy().to_string();
+                let dst = dir.join(format!("{}.{}", stem, if fmt == "jpeg" { "jpg" } else { &fmt }));
+                if dst == *src { skipped += 1; continue; }
+                if dst.exists() {
+                    if overwrite == 2 { skipped += 1; continue; }
+                    if overwrite == 0 { skipped += 1; continue; } // "ask" skips; nothing prompts in a worker
+                }
+                let img = match legacy::load_any(src) { Ok(i) => i, Err(_) => { failed += 1; continue } };
+                let rgb = img.to_rgb8();
+                let saved = std::fs::File::create(&dst).map_err(|e| e.to_string())
+                    .and_then(|mut f| image::DynamicImage::ImageRgb8(rgb).write_to(&mut f, image_fmt).map_err(|e| e.to_string()));
+                match saved {
+                    Ok(()) => {
+                        done += 1;
+                        if first.is_none() { first = Some(dst.clone()); }
+                        if remove_orig { let _ = std::fs::remove_file(src); }
+                    }
+                    Err(_) => failed += 1,
+                }
+            }
+            let msg = format!("converted {} -> {} images in {} ({} skipped, {} failed)",
+                              fmt.to_uppercase(), done, dir.display(), skipped, failed);
+            let _ = tx.send((msg, first));
+        });
+        self.bg_task = Some(rx);
+    }
+
     /// Contact sheet with options (size, columns, images per sheet, file name with a
     /// counter, output folder). Runs on a worker thread: on a small machine the old
     /// version froze the window with no feedback.
@@ -667,6 +728,10 @@ impl App {
         m.insert("rename_start".to_string(), self.rename_start.to_string());
         m.insert("lb_template".to_string(), self.lb_template.clone());
         m.insert("view_list".to_string(), (self.view_list as u8).to_string());
+        m.insert("conv_fmt".to_string(), self.conv_fmt.clone());
+        m.insert("conv_dir".to_string(), self.conv_dir.clone());
+        m.insert("conv_overwrite".to_string(), self.conv_overwrite.to_string());
+        m.insert("conv_remove".to_string(), (self.conv_remove as u8).to_string());
         m.insert("cols".to_string(), self.cols.iter().map(|c| if *c { "1" } else { "0" }).collect::<String>());
         m.insert("list_sort".to_string(), self.list_sort.to_string());
         m
@@ -695,6 +760,10 @@ impl App {
         if let Some(v) = num("rename_start") { self.rename_start = v; }
         if let Some(v) = m.get("lb_template") { self.lb_template = v.clone(); }
         if let Some(v) = num("view_list") { self.view_list = v == 1; }
+        if let Some(v) = m.get("conv_fmt") { self.conv_fmt = v.clone(); }
+        if let Some(v) = m.get("conv_dir") { self.conv_dir = v.clone(); }
+        if let Some(v) = num("conv_overwrite") { self.conv_overwrite = v as u8; }
+        if let Some(v) = num("conv_remove") { self.conv_remove = v == 1; }
         if let Some(v) = m.get("cols") {
             let flags: Vec<char> = v.chars().collect();
             for (i, slot) in self.cols.iter_mut().enumerate() {
@@ -959,10 +1028,11 @@ enum Act {
     CopyTo, MoveTo, Rename, Describe, Props,
     NewFolder, Refresh, Thumb(u32), Options,
     Sheet, Gallery, Lightbox, Levels, Plugins, CacheStats,
-    About, Exit, AutoRefresh, Associate, OpenFolder,
+    About, Exit, AutoRefresh, Associate, OpenFolder, Convert,
 }
 
 enum Dlg {
+    Convert,
     OpenFolder(String),
     SheetOptions,
     RenameSeries,
@@ -1039,6 +1109,9 @@ impl App {
                     let cur = self.descripts.get(&key).cloned().unwrap_or_default();
                     self.dlg = Some(Dlg::Describe(cur));
                 }
+            }
+            Act::Convert => {
+                self.dlg = Some(Dlg::Convert);
             }
             Act::OpenFolder => {
                 // "Open" should mean open a folder - Open and Preview were the same
@@ -1125,6 +1198,10 @@ impl App {
 
     /// Dialog windows: rename, copy/move to, describe, delete confirm, options.
     fn show_dialogs(&mut self, ctx: &egui::Context) {
+        if matches!(self.dlg, Some(Dlg::Convert)) {
+            self.show_convert_dialog(ctx);
+            return;
+        }
         if matches!(self.dlg, Some(Dlg::SheetOptions)) {
             self.show_sheet_dialog(ctx);
             return;
@@ -1139,13 +1216,14 @@ impl App {
             let mut commit = false;
             let mut buf = match &d {
                 Dlg::Rename(s) | Dlg::CopyTo(s) | Dlg::MoveTo(s) | Dlg::Describe(s) | Dlg::OpenFolder(s) => s.clone(),
-                Dlg::ConfirmDelete | Dlg::RenameSeries | Dlg::SheetOptions => String::new(),
+                Dlg::ConfirmDelete | Dlg::RenameSeries | Dlg::SheetOptions | Dlg::Convert => String::new(),
             };
             let title = match &d {
                 Dlg::RenameSeries => "Rename series",
                 Dlg::SheetOptions => "Contact sheet",
                 Dlg::Rename(_) => "Rename",
                 Dlg::OpenFolder(_) => "Open folder",
+                Dlg::Convert => "Format conversion",
                 Dlg::CopyTo(_) => "Copy To...",
                 Dlg::MoveTo(_) => "Move To...",
                 Dlg::Describe(_) => "Describe...",
@@ -1158,6 +1236,7 @@ impl App {
                         ui.label(format!("Delete {} permanently?", n));
                         ui.label(egui::RichText::new("(the original uses the recycle bin; this does not)").small().weak());
                     }
+                    Dlg::Convert => {}
                     Dlg::OpenFolder(_) => {
                         let target = PathBuf::from(buf.trim());
                         if target.is_dir() {
@@ -1180,6 +1259,7 @@ impl App {
                     }
                     Dlg::RenameSeries => {}
                     Dlg::SheetOptions => {}
+                    Dlg::Convert => {}
                     Dlg::OpenFolder(_) => {}
                 }
                 ui.horizontal(|ui| {
@@ -1191,6 +1271,7 @@ impl App {
             if cancel { keep = false; }
             if commit {
                 match d {
+                    Dlg::Convert => { self.do_convert(); }
                     Dlg::OpenFolder(_) => {
                         let target = PathBuf::from(buf.trim());
                         if target.is_dir() {
@@ -1295,6 +1376,48 @@ impl App {
     /// Rename a whole selection with a running number - the original's "Rename series".
     /// Contact sheet options: thumbnail size, columns, images per sheet, file name
     /// (with a # counter) and output folder.
+    /// Format conversion dialog, mirroring the right-click Convert of the original.
+    fn show_convert_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        let mut ok = false;
+        let mut cancel = false;
+        let n = { let s = self.sel_paths(); if s.len() > 1 { s.len() } else { self.action_files().len() } };
+        egui::Window::new("Format conversion").collapsible(false).resizable(false)
+            .default_pos([240.0, 150.0]).open(&mut open).show(ctx, |ui| {
+                ui.label(format!("{} image(s) will be converted.", n));
+                egui::Grid::new("conv").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
+                    ui.label("Destination format");
+                    ui.horizontal(|ui| {
+                        for (label, val) in [("PNG", "png"), ("JPG", "jpg"), ("BMP", "bmp"), ("GIF", "gif"), ("TIFF", "tif"), ("WEBP", "webp")] {
+                            ui.selectable_value(&mut self.conv_fmt, val.to_string(), label);
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("To folder");
+                    ui.text_edit_singleline(&mut self.conv_dir);
+                    ui.end_row();
+                    ui.label("If the file exists");
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.conv_overwrite, 1, "Overwrite");
+                        ui.selectable_value(&mut self.conv_overwrite, 2, "Skip");
+                    });
+                    ui.end_row();
+                    ui.label("");
+                    ui.checkbox(&mut self.conv_remove, "Remove the original after a successful conversion");
+                    ui.end_row();
+                });
+                ui.label(egui::RichText::new("An empty folder converts beside the originals.").weak());
+                ui.label(egui::RichText::new("PCX and TGA are read-only here; DNG needs a raw encoder, so TIFF is the archival choice.").weak());
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Convert").clicked() { ok = true; }
+                    if ui.button("Cancel").clicked() { cancel = true; }
+                });
+            });
+        if ok { self.dlg = None; self.do_convert(); }
+        else if cancel || !open { self.dlg = None; }
+    }
+
     fn show_sheet_dialog(&mut self, ctx: &egui::Context) {
         let mut open = true;
         let mut ok = false;
@@ -1467,6 +1590,7 @@ impl App {
                 if ui.button("HTML Gallery").clicked() { act = Some(Act::Gallery); ui.close_menu(); }
                 if ui.button("Lightbox").clicked() { act = Some(Act::Lightbox); ui.close_menu(); }
                 ui.separator();
+                if ui.button("Convert selection to...").clicked() { act = Some(Act::Convert); ui.close_menu(); }
                 if ui.button("Associate image types with DET_VIEW...").clicked() { act = Some(Act::Associate); ui.close_menu(); }
             });
             ui.menu_button("Plug-ins", |ui| {
@@ -2376,7 +2500,8 @@ impl eframe::App for App {
                             ui.separator();
                             if ui.button("Delete").clicked() { ctx_act = Some(Act::Delete); ui.close_menu(); }
                             if ui.button("Rename").clicked() { ctx_act = Some(Act::Rename); ui.close_menu(); }
-                            if ui.button("Describe...").clicked() { ctx_act = Some(Act::Describe); ui.close_menu(); }
+                            // descript.ion is legacy; Description stays for folders that already have one
+                            if ui.button("Convert to...").clicked() { ctx_act = Some(Act::Convert); ui.close_menu(); }
                             ui.separator();
                             if ui.button("Properties...").clicked() { ctx_act = Some(Act::Props); ui.close_menu(); }
                         });

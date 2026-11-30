@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.0.7 - 2026-11-30
+
+### Added
+- **Format conversion** from the right-click menu (or Tools): PNG, JPG, BMP, GIF,
+  TIFF and WEBP, with "to folder", overwrite or skip for existing files, and an option
+  to remove the original after a successful conversion. Runs on a worker thread with
+  the same progress and completion feedback as the contact sheet.
+  PCX and TGA are no longer offered as targets — they are read-only now. DNG is not
+  offered either: a DNG built from decoded RGB would carry none of the properties that
+  make the format useful, so TIFF is the archival choice.
+
+### Changed
+- **Describe is no longer on the menus.** `descript.ion` is a legacy format from
+  before EXIF/XMP; the reader stays so existing folders still show their descriptions
+  in the Details view, but new descriptions are not written until there is a proper
+  metadata editor.
+
 ## 1.0.6 - 2026-11-30
 
 ### Added
