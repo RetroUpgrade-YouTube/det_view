@@ -1115,6 +1115,14 @@ impl Drop for App {
 }
 
 impl eframe::App for App {
+    /// Always clear to a fully opaque colour. On some virtual adapters (WARP in a VM)
+    /// the surface ends up composited with partial alpha, which lets the desktop show
+    /// through the window and makes every label look washed out.
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        let c = visuals.panel_fill.to_normalized_gamma_f32();
+        [c[0], c[1], c[2], 1.0]
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // dark/light/auto - egui's own built-in themes; auto follows the system theme (toggle ours)
         let sys_dark = matches!(ctx.system_theme(), Some(egui::Theme::Dark));
@@ -1723,14 +1731,14 @@ impl eframe::App for App {
                                 egui::Align2::CENTER_CENTER,
                                 format!("{} KB", kb),
                                 egui::FontId::proportional(10.0),
-                                egui::Color32::from_gray(205),
+                                ui.visuals().text_color(),
                             );
                             clipped.text(
                                 egui::pos2(rect.center().x, rect.bottom() - 19.0),
                                 egui::Align2::CENTER_CENTER,
                                 format!("{}x{}", t.dims.0, t.dims.1),
                                 egui::FontId::proportional(10.0),
-                                egui::Color32::from_gray(160),
+                                ui.visuals().weak_text_color(),
                             );
                             let mut nm = t.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                             let max_chars = ((rect.width() / 6.2) as usize).max(8);
@@ -1742,7 +1750,7 @@ impl eframe::App for App {
                                 egui::Align2::CENTER_CENTER,
                                 nm,
                                 egui::FontId::proportional(9.5),
-                                egui::Color32::from_gray(185),
+                                ui.visuals().weak_text_color(),
                             );
                         }
                         let is_sel = self.sel_set.contains(&i)
@@ -1862,7 +1870,9 @@ fn software_gl_beside_exe() -> bool {
 }
 
 fn main() -> eframe::Result<()> {
-    let mut vb = egui::ViewportBuilder::default().with_inner_size([1280.0, 860.0]);
+    let mut vb = egui::ViewportBuilder::default()
+        .with_inner_size([1280.0, 860.0])
+        .with_transparent(false); // never ask for a translucent surface
     if let Some(ic) = app_icon() {
         vb = vb.with_icon(Arc::new(ic)); // our logo on the window (egui 0.29: with_icon takes Arc<IconData>)
     }

@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.0.4 - 2026-11-30
+
+### Fixed
+- **Washed-out window on virtual graphics adapters.** The surface was being composited
+  with partial alpha, letting the desktop through and making labels look grey on grey.
+  The window is now explicitly non-transparent and the frame is cleared to a fully
+  opaque colour.
+- **Labels unreadable in light theme.** Thumbnail captions and secondary text used
+  hardcoded greys; they now follow the active theme.
+
+### Note
+- VirtualBox and other VMs without DirectX 12 or Vulkan cannot create a WARP surface
+  either, so on those machines the software-OpenGL download is the working option.
+
 ## 1.0.3 - 2026-11-30
 
 ### Fixed
