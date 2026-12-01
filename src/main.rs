@@ -284,7 +284,15 @@ fn cmd_html(folder: &Path, out: &Path, columns: u32, per_page: Option<u32>) -> R
             return Ok(());
         }
     }
-    let html = gallery::render(&entries, columns as usize, "", "");
+    let html = {
+        let page_dir = std::path::Path::new(out).parent().unwrap_or(std::path::Path::new("."));
+        let folders: Vec<String> = std::fs::read_dir(page_dir).map(|rd| rd.filter_map(|e| e.ok())
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.to_ascii_lowercase() != "thumbs")
+            .collect()).unwrap_or_default();
+        gallery::render_with_folders(&entries, &folders, columns as usize, "", "")
+    };
     std::fs::write(out, html).map_err(|e| e.to_string())?;
     println!("gallery: {} images -> {}", entries.len(), out.display());
     Ok(())

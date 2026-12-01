@@ -94,6 +94,7 @@ struct App {
     conv_dir: String,
     conv_overwrite: u8,
     conv_remove: bool,
+    conv_quality: u8,
     cols: [bool; 12],
     exif_cache: std::collections::HashMap<PathBuf, legacy::exif::Summary>,
     list_sort: u8,
@@ -107,7 +108,11 @@ struct App {
     sheet_per: usize,
     sheet_name: String,
     sheet_dir: String,
+    show_about: bool,
+    view_zoom: f32,
+    enlarge_small: bool,
     bg_task: Option<std::sync::mpsc::Receiver<(String, Option<PathBuf>)>>,
+    bg_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     bg_label: String,
     last_out: Option<PathBuf>,
     lb_template: String,
@@ -148,11 +153,15 @@ impl App {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let purge_on_exit = std::env::args().any(|a| a == "--purge");
         let no_cache = std::env::args().any(|a| a == "--no-cache");
-        let arg = std::env::args()
-            .skip(1)
-            .find(|a| !a.starts_with("--"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        // no parameter: start where the user last was (Detlef), else the working dir
+        let explicit = std::env::args().skip(1).find(|a| !a.starts_with("--")).map(PathBuf::from);
+        let arg = explicit.unwrap_or_else(|| {
+            let saved = settings::load();
+            saved.get("last_dir")
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+        });
 
         // passing a file opens its folder with that image already in view mode
         let (root, open_file) = if arg.is_file() {
@@ -199,6 +208,7 @@ impl App {
             conv_dir: String::new(),
             conv_overwrite: 0,
             conv_remove: false,
+            conv_quality: 90,
             cols: [true, true, true, true, true, true, false, false, false, false, false, false],
             exif_cache: std::collections::HashMap::new(),
             list_sort: 0,
@@ -212,7 +222,11 @@ impl App {
             sheet_per: 0,
             sheet_name: "sheet_###.png".to_string(),
             sheet_dir: String::new(),
+            show_about: false,
+            view_zoom: 1.0,
+            enlarge_small: true,
             bg_task: None,
+            bg_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             bg_label: String::new(),
             last_out: None,
             lb_order: Vec::new(),
@@ -734,13 +748,17 @@ impl App {
     /// selected). Runs on a worker thread: the old ACDSee dialog this mirrors could
     /// sit on 200 files for a while.
     fn do_convert(&mut self) {
+        // one selected file converts that file; nothing selected converts the folder
         let mut files = self.sel_paths();
-        if files.len() < 2 { files = self.action_files(); }
+        if files.is_empty() { files = self.action_files(); }
         if files.is_empty() { self.status = "nothing to convert".into(); return; }
         let fmt = self.conv_fmt.clone();
         let dir = if self.conv_dir.trim().is_empty() { self.root.clone() } else { std::path::PathBuf::from(self.conv_dir.trim()) };
         let overwrite = self.conv_overwrite;
         let remove_orig = self.conv_remove;
+        let quality = self.conv_quality.clamp(1, 100);
+        self.bg_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+        let cancel_conv = self.bg_cancel.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         self.bg_label = format!("converting {} image(s) to {}...", files.len(), fmt.to_uppercase());
         std::thread::spawn(move || {
@@ -756,6 +774,7 @@ impl App {
             let (mut done, mut skipped, mut failed) = (0usize, 0usize, 0usize);
             let mut first: Option<std::path::PathBuf> = None;
             for src in &files {
+                if cancel_conv.load(std::sync::atomic::Ordering::Relaxed) { break; }
                 let stem = src.file_stem().unwrap_or_default().to_string_lossy().to_string();
                 let dst = dir.join(format!("{}.{}", stem, if fmt == "jpeg" { "jpg" } else { &fmt }));
                 if dst == *src { skipped += 1; continue; }
@@ -765,8 +784,15 @@ impl App {
                 }
                 let img = match legacy::load_any(src) { Ok(i) => i, Err(_) => { failed += 1; continue } };
                 let rgb = img.to_rgb8();
-                let saved = std::fs::File::create(&dst).map_err(|e| e.to_string())
-                    .and_then(|mut f| image::DynamicImage::ImageRgb8(rgb).write_to(&mut f, image_fmt).map_err(|e| e.to_string()));
+                let saved = (|| -> Result<(), String> {
+                    let mut f = std::fs::File::create(&dst).map_err(|e| e.to_string())?;
+                    if image_fmt == image::ImageFormat::Jpeg {
+                        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut f, quality);
+                        enc.encode_image(&rgb).map_err(|e| e.to_string())
+                    } else {
+                        image::DynamicImage::ImageRgb8(rgb).write_to(&mut f, image_fmt).map_err(|e| e.to_string())
+                    }
+                })();
                 match saved {
                     Ok(()) => {
                         done += 1;
@@ -810,6 +836,9 @@ impl App {
         m.insert("conv_dir".to_string(), self.conv_dir.clone());
         m.insert("conv_overwrite".to_string(), self.conv_overwrite.to_string());
         m.insert("conv_remove".to_string(), (self.conv_remove as u8).to_string());
+        m.insert("conv_quality".to_string(), self.conv_quality.to_string());
+        m.insert("enlarge_small".to_string(), (self.enlarge_small as u8).to_string());
+        m.insert("last_dir".to_string(), self.root.display().to_string());
         m.insert("cols".to_string(), self.cols.iter().map(|c| if *c { "1" } else { "0" }).collect::<String>());
         m.insert("list_sort".to_string(), self.list_sort.to_string());
         m
@@ -842,6 +871,8 @@ impl App {
         if let Some(v) = m.get("conv_dir") { self.conv_dir = v.clone(); }
         if let Some(v) = num("conv_overwrite") { self.conv_overwrite = v as u8; }
         if let Some(v) = num("conv_remove") { self.conv_remove = v == 1; }
+        if let Some(v) = num("conv_quality") { self.conv_quality = v.clamp(1, 100) as u8; }
+        if let Some(v) = num("enlarge_small") { self.enlarge_small = v == 1; }
         if let Some(v) = m.get("cols") {
             let flags: Vec<char> = v.chars().collect();
             for (i, slot) in self.cols.iter_mut().enumerate() {
@@ -991,8 +1022,31 @@ impl App {
         if let Some(p) = goto { self.scan(p); }
     }
 
+    /// A small drawn icon: a folder or a drive. Text glyphs are unreliable across
+    /// fonts, so these are painted shapes.
+    fn draw_icon(ui: &mut egui::Ui, kind: u8) {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+        let c = if kind == 0 { egui::Color32::from_rgb(214, 178, 92) } else { egui::Color32::from_rgb(150, 170, 200) };
+        let p = ui.painter();
+        if kind == 0 {
+            // folder: a body with a small tab
+            let body = egui::Rect::from_min_max(rect.min + egui::vec2(1.0, 4.0), rect.max - egui::vec2(1.0, 1.0));
+            p.rect_filled(body, 2.0, c);
+            let tab = egui::Rect::from_min_size(rect.min + egui::vec2(2.0, 2.0), egui::vec2(6.0, 3.0));
+            p.rect_filled(tab, 1.0, c);
+        } else {
+            // drive: a flat box with a slot
+            let body = egui::Rect::from_min_max(rect.min + egui::vec2(1.0, 3.0), rect.max - egui::vec2(1.0, 2.0));
+            p.rect_filled(body, 2.0, c);
+            p.rect_filled(egui::Rect::from_min_size(rect.min + egui::vec2(3.0, 8.0), egui::vec2(8.0, 1.5)), 0.5,
+                egui::Color32::from_gray(60));
+        }
+    }
+
     fn do_sheet(&mut self) {
-        let files = self.action_files();
+        // the sheet follows the selection; the whole folder only when nothing is picked
+        let sel = self.sel_paths();
+        let files = if sel.is_empty() { self.action_files() } else { sel };
         if files.is_empty() { self.status = "nothing to put on a sheet".into(); return; }
         let cell = self.sheet_cell.clamp(48, 1024);
         let cols = self.sheet_cols.clamp(1, 20);
@@ -1003,12 +1057,15 @@ impl App {
             std::path::PathBuf::from(self.sheet_dir.trim())
         };
         let pattern = self.sheet_name.clone();
+        self.bg_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+        let cancel_sheet = self.bg_cancel.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         self.bg_label = format!("building contact sheet(s) from {} images...", files.len());
         std::thread::spawn(move || {
             let _ = std::fs::create_dir_all(&dir);
             let mut made: Vec<std::path::PathBuf> = Vec::new();
             for (n, chunk) in files.chunks(per).enumerate() {
+                if cancel_sheet.load(std::sync::atomic::Ordering::Relaxed) { break; }
                 let cells: Vec<(image::ImageBuffer<image::Rgb<u8>, Vec<u8>>, u32, u32)> = chunk.iter().filter_map(|p| {
                     let img = legacy::load_any(p).ok()?;
                     Some((img.to_rgb8().clone(), img.width(), img.height()))
@@ -1034,9 +1091,12 @@ impl App {
 
     /// HTML gallery on a worker thread with a completion message naming the page.
     fn do_gallery(&mut self) {
-        let files = self.action_files();
+        let sel = self.sel_paths();
+        let files = if sel.is_empty() { self.action_files() } else { sel };
         if files.is_empty() { self.status = "nothing to put in a gallery".into(); return; }
         let page_dir = self.root.clone();
+        self.bg_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+        let cancel_gal = self.bg_cancel.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         self.bg_label = format!("building HTML gallery from {} images...", files.len());
         std::thread::spawn(move || {
@@ -1048,6 +1108,7 @@ impl App {
             }
             let mut entries: Vec<(String, String)> = Vec::new();
             for p in &files {
+                if cancel_gal.load(std::sync::atomic::Ordering::Relaxed) { break; }
                 let img = match legacy::load_any(p) { Ok(i) => i, Err(_) => continue };
                 let (fw, fh) = sheet::fit_size(img.width(), img.height(), sheet::DEFAULT_CELL);
                 let fit = image::imageops::resize(&img.to_rgb8(), fw, fh, image::imageops::FilterType::Nearest);
@@ -1056,7 +1117,16 @@ impl App {
                 if fit.save(thumbs.join(format!("{}.png", stem))).is_err() { continue; }
                 entries.push((name, format!("thumbs/{}.png", stem)));
             }
-            let html = gallery::render(&entries, sheet::DEFAULT_COLUMNS as usize, "", "");
+            // subfolders are listed too, so the page is not a dead end
+            let folders: Vec<String> = std::fs::read_dir(&page_dir).map(|rd| rd.filter_map(|e| e.ok())
+                .filter(|e| e.path().is_dir())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| {
+                    let l = n.to_ascii_lowercase();
+                    l != "thumbs" && l != "$recycle.bin" && l != "system volume information"
+                })
+                .collect()).unwrap_or_default();
+            let html = gallery::render_with_folders(&entries, &folders, sheet::DEFAULT_COLUMNS as usize, "", "");
             let msg = match std::fs::write(&dst, html) {
                 Ok(()) => format!("HTML gallery done: {} images -> {}", entries.len(), dst.display()),
                 Err(e) => format!("HTML gallery failed: {e}"),
@@ -1274,7 +1344,7 @@ impl App {
                 self.status = format!("cache: {} files, {:.1} MiB", n, b as f64 / 1_048_576.0);
             }
             Act::About => {
-                self.status = "DET_VIEW - clean-room viewer, x64, MIT-style own code".into();
+                self.show_about = true;
             }
             Act::Exit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Act::AutoRefresh => {}
@@ -1449,11 +1519,12 @@ impl App {
                 match self.opt_tab {
                     1 => {
                         ui.label("Thumbnail size");
-                        ui.add(egui::Slider::new(&mut self.thumb_px, 64.0..=256.0).text("px"));
+                        ui.add(egui::Slider::new(&mut self.thumb_px, 64.0..=384.0).text("px"));
                         ui.checkbox(&mut self.auto_refresh, "Auto-refresh folder listing");
                     }
                     2 => {
                         ui.checkbox(&mut self.fit, "Shrink to fit window when opening an image");
+                        ui.checkbox(&mut self.enlarge_small, "Enlarge smaller images to fill the window");
                         ui.label("Viewer background follows the theme.");
                     }
                     3 => {
@@ -1505,11 +1576,15 @@ impl App {
                         ui.selectable_value(&mut self.conv_overwrite, 2, "Skip");
                     });
                     ui.end_row();
+                    ui.label("Quality");
+                    ui.add(egui::Slider::new(&mut self.conv_quality, 1..=100).suffix(" %"));
+                    ui.end_row();
                     ui.label("");
                     ui.checkbox(&mut self.conv_remove, "Remove the original after a successful conversion");
                     ui.end_row();
                 });
                 ui.label(egui::RichText::new("An empty folder converts beside the originals.").weak());
+                ui.label(egui::RichText::new("Quality applies to JPG; WebP is written losslessly by the encoder we use.").weak());
                 ui.label(egui::RichText::new("PCX and TGA are read-only here; DNG needs a raw encoder, so TIFF is the archival choice.").weak());
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -1519,6 +1594,65 @@ impl App {
             });
         if ok { self.dlg = None; self.do_convert(); }
         else if cancel || !open { self.dlg = None; }
+    }
+
+    /// About box: version, decoders, licence. A normal dialog, closable with ESC.
+    /// Blocking progress dialog for contact sheet / gallery / conversion: it dims the
+    /// rest of the window and can be cancelled with the button or ESC.
+    fn show_progress_dialog(&mut self, ctx: &egui::Context) {
+        if self.bg_task.is_none() { return; }
+        let mut cancel = false;
+        let label = self.bg_label.clone();
+        // dim everything behind, and swallow clicks so the window really is blocked
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("bg_dim"))
+            .fixed_pos(screen.min)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
+                ui.painter().rect_filled(screen, 0.0, egui::Color32::from_black_alpha(150));
+            });
+        egui::Window::new("Working").collapsible(false).resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_width(340.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(label);
+                });
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("ESC or Cancel stops after the current image.").weak());
+                ui.add_space(6.0);
+                if ui.button("Cancel").clicked() { cancel = true; }
+            });
+        let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if cancel || esc {
+            self.bg_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.status = "cancelling...".into();
+        }
+    }
+
+    fn show_about_window(&mut self, ctx: &egui::Context) {
+        if !self.show_about { return; }
+        let mut open = true;
+        egui::Window::new("About DET_VIEW").collapsible(false).resizable(false)
+            .default_pos([260.0, 160.0]).open(&mut open).show(ctx, |ui| {
+                ui.heading(format!("DET_VIEW {}", env!("CARGO_PKG_VERSION")));
+                ui.label("A fast image browser and viewer for Windows x64.");
+                ui.label(egui::RichText::new("MIT licensed - https://github.com/RetroUpgrade-YouTube/det_view").weak());
+                ui.separator();
+                ui.label(egui::RichText::new("Decoders built in").strong());
+                ui.label("JPEG, PNG, GIF, BMP, TIFF, WebP, ICO, TGA, PCX, DIB, DCX, PSD, Utah RLE, WMF, EMF");
+                ui.label("Camera raw: CR2, CR3, CRW, NEF, NRW, ARW, SRF, SR2, DNG, ORF, RW2, RAF, PEF, SRW, MRW, 3FR, ERF, MEF, MOS, X3F");
+                ui.label(egui::RichText::new("RAW uses dcraw when a dcraw.exe sits next to the program, otherwise the built-in decoder, otherwise the camera preview.").weak());
+                ui.separator();
+                ui.label(format!("Settings: {}", settings::path().map(|p| p.display().to_string()).unwrap_or_default()));
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Close").clicked() { self.show_about = false; }
+                });
+            });
+        if !open { self.show_about = false; }
     }
 
     fn show_sheet_dialog(&mut self, ctx: &egui::Context) {
@@ -1696,9 +1830,7 @@ impl App {
                 if ui.button("Convert selection to...").clicked() { act = Some(Act::Convert); ui.close_menu(); }
                 if ui.button("Associate image types with DET_VIEW...").clicked() { act = Some(Act::Associate); ui.close_menu(); }
             });
-            ui.menu_button("Plug-ins", |ui| {
-                if ui.button("Decoders...").clicked() { act = Some(Act::Plugins); ui.close_menu(); }
-            });
+            // the decoder list is part of About now (Detlef: no menu of its own)
             ui.menu_button("Database", |ui| {
                 if ui.button("Cache Statistics").clicked() { act = Some(Act::CacheStats); ui.close_menu(); }
             });
@@ -1760,7 +1892,10 @@ impl eframe::App for App {
         }
         if self.full_screen != self.full_screen_applied {
             self.full_screen_applied = self.full_screen;
+            // a full screen image should be only the image: no frame, no buttons
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(!self.full_screen));
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.full_screen));
+            self.view_zoom = 1.0;
         }
         self.drain(ctx);
 
@@ -1998,6 +2133,8 @@ impl eframe::App for App {
                 self.dlg = None;
             } else if self.lb_open {
                 self.lb_open = false;
+            } else if self.show_about {
+                self.show_about = false;
             } else if self.show_options {
                 self.show_options = false;
             } else {
@@ -2090,14 +2227,26 @@ impl eframe::App for App {
                     // view mode shows either fit or 1:1, not a pan.
                     {
                         let dy = ui.input(|i| i.raw_scroll_delta.y);
+                        let ctrl = ui.input(|i| i.modifiers.command);
                         if dy.abs() > 0.0 {
-                            let dir = if dy < 0.0 { 1 } else { -1 };
                             ui.input_mut(|i| {
                                 i.raw_scroll_delta = egui::Vec2::ZERO;
                                 i.smooth_scroll_delta = egui::Vec2::ZERO;
                             });
-                            self.step(dir);
-                            self.last_advance = Instant::now();
+                            if ctrl {
+                                self.view_zoom = (self.view_zoom * (1.0 + dy * 0.002)).clamp(0.1, 12.0);
+                            } else {
+                                let dir = if dy < 0.0 { 1 } else { -1 };
+                                self.step(dir);
+                                self.last_advance = Instant::now();
+                            }
+                        }
+                        // keypad + / - zoom, as in every other viewer
+                        if ui.input(|i| i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)) {
+                            self.view_zoom = (self.view_zoom * 1.25).clamp(0.1, 12.0);
+                        }
+                        if ui.input(|i| i.key_pressed(egui::Key::Minus)) {
+                            self.view_zoom = (self.view_zoom / 1.25).clamp(0.1, 12.0);
                         }
                     }
                     if self.full_screen {
@@ -2114,9 +2263,11 @@ impl eframe::App for App {
                         Some(tex) => {
                             if self.fit {
                                 let avail = ui.available_size();
-                                let s = (avail.x / dims.0.max(1) as f32)
+                                let mut s = (avail.x / dims.0.max(1) as f32)
                                     .min(avail.y / dims.1.max(1) as f32)
                                     .max(0.01);
+                                if !self.enlarge_small { s = s.min(1.0); }
+                                let s = s * self.view_zoom;
                                 let size = egui::vec2(dims.0 as f32 * s, dims.1 as f32 * s);
                                 let rect = egui::Rect::from_center_size(ui.max_rect().center(), size);
                                 ui.painter().image(tex.id(), rect,
@@ -2174,6 +2325,14 @@ impl eframe::App for App {
                 ui.label("size");
                 ui.add(egui::Slider::new(&mut self.thumb_px, 64.0..=384.0).show_value(false));
                 ui.separator();
+                ui.separator();
+                if ui.selectable_label(!self.view_list, "thumbs").on_hover_text("thumbnail grid").clicked() {
+                    self.view_list = false;
+                }
+                if ui.selectable_label(self.view_list, "details").on_hover_text("file list").clicked() {
+                    self.view_list = true;
+                }
+                ui.separator();
                 for (label, mode) in [("auto", 0u8), ("dark", 1), ("light", 2), ("grey", 3)] {
                     if ui.selectable_label(self.theme_mode == mode, label).clicked() {
                         self.theme_mode = mode;
@@ -2224,11 +2383,7 @@ impl eframe::App for App {
                     self.lb_sel.clear();
                     self.lb_open = true;
                 }
-                if self.bg_task.is_some() {
-                    ui.separator();
-                    ui.spinner();
-                    ui.label(self.bg_label.clone());
-                } else if !self.status.is_empty() {
+                if self.bg_task.is_none() && !self.status.is_empty() {
                     ui.separator();
                     ui.label(self.status.clone());
                     // jump straight to what was just produced
@@ -2250,9 +2405,13 @@ impl eframe::App for App {
             let mut goto_drive: Option<PathBuf> = None;
             for c in b'A'..=b'Z' {
                 let p = PathBuf::from(format!("{}:\\", c as char));
-                if p.exists() && ui.selectable_label(false, format!("{}:\\", c as char)).clicked() {
-                    goto_drive = Some(p);
-                }
+                if !p.exists() { continue; }
+                ui.horizontal(|ui| {
+                    Self::draw_icon(ui, 1);
+                    if ui.selectable_label(false, format!("{}:\\", c as char)).clicked() {
+                        goto_drive = Some(p);
+                    }
+                });
             }
             if let Some(p) = goto_drive {
                 self.scan(p);
@@ -2291,7 +2450,10 @@ impl eframe::App for App {
                             continue;
                         }
                     }
-                    let resp = ui.selectable_label(false, name.clone());
+                    let resp = ui.horizontal(|ui| {
+                        Self::draw_icon(ui, 0);
+                        ui.selectable_label(false, name.clone())
+                    }).inner;
                     if resp.clicked() {
                         goto = Some(d.clone());
                     }
@@ -2432,6 +2594,8 @@ impl eframe::App for App {
         }
 
         self.show_dialogs(ctx);
+        self.show_about_window(ctx);
+        self.show_progress_dialog(ctx);
 
         let mut ctx_act: Option<Act> = None;
         // No right margin: the scroll bar then sits at the window edge like a normal
@@ -2465,6 +2629,7 @@ impl eframe::App for App {
             }
             let cell = self.thumb_px;
             egui::ScrollArea::vertical()
+                .auto_shrink([false, false]) // fill the panel, so the bar is at the edge
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                 .show(ui, |ui| {
                 let avail = ui.available_width();

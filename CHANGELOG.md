@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.0.9 - 2026-12-01
+
+### Fixed
+- **Contact sheet, HTML gallery and Convert now follow the selection.** They operated on
+  the whole folder regardless of what was marked.
+- **The HTML gallery lists subfolders** instead of being a dead end, and raw files appear
+  in it (they were excluded by the same file-list bug fixed in 1.0.8).
+- **The gallery scroll bar sits at the pane edge** instead of hugging the last column.
+- **Options ▸ Thumbnails** no longer caps the size at 256 px or shrinks a bigger setting
+  when the dialog opens.
+- **Full screen is only the image**: no window frame, no buttons.
+
+### Added
+- **Cancellable progress dialog** for contact sheet, gallery and conversion — a dimmed
+  window with Cancel, also closable with ESC — instead of a status note in the toolbar.
+- **Full-screen navigation and zoom**: arrow keys and wheel move between images,
+  Ctrl+wheel and keypad +/- zoom.
+- **"Enlarge smaller images to fill the window"** in Options ▸ Viewer.
+- **Quality slider** for conversion (applies to JPEG; WebP is written losslessly).
+- **About box** with the decoder list, version and settings path; the separate Plug-ins
+  menu is gone.
+- **Thumbnail/Details buttons** next to the colour scheme selector.
+- **Remembered folder**: started without a parameter, DET_VIEW reopens the last directory.
+- **Folder and drive icons** in the tree.
+
 ## 1.0.8 - 2026-11-30
 
 ### Added

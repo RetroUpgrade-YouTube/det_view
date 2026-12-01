@@ -15,6 +15,21 @@ pub fn escape(s: &str) -> String {
 /// entries: (source file name as shown/linked, thumbnail file relative to the page). Order is the caller's;
 /// we keep it exactly. Header/footer are plain text lines, escaped.
 /// Single-page renderer - bytes unchanged from our verified v1; nav bar only appears in multi-page mode.
+/// Subfolders are linked at the top of the page, the way the original listed them, so a
+/// page can be walked down into instead of being a dead end.
+pub fn render_with_folders(entries: &[(String, String)], folders: &[String], columns: usize, header: &str, footer: &str) -> String {
+    let mut h = render(entries, columns, header, footer);
+    if !folders.is_empty() {
+        let mut list = String::from("<p><b>Folders</b><br>\n");
+        for f in folders {
+            let _ = writeln!(list, "<a href=\"{0}/\">{0}/</a><br>", escape(f));
+        }
+        list.push_str("</p>\n");
+        h = h.replace("<table>\n", &format!("{}{}", list, "<table>\n"));
+    }
+    h
+}
+
 pub fn render(entries: &[(String, String)], columns: usize, header: &str, footer: &str) -> String {
     let mut h = String::new();
     h.push_str("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>ImageMap</title></head>\n<body>\n");
