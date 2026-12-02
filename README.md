@@ -100,6 +100,15 @@ cargo test
 Over a hundred test cases cover the decoders, the EXIF rotation table, the levels
 maths, the gallery and lightbox templating, and the cache.
 
+## Credits
+
+**Detlef Amend** — beta testing and product direction. Most of the usability in this
+program started as his bug report: tools that ignored the selection, a right-click that
+acted on the wrong file, "full screen" that still had a frame around it, the rename a new
+folder should offer, the details view with camera data, the conversion dialog. He also
+brought the photographer's view of what the program is for, which is not visible in any
+feature list.
+
 ## Licence
 
 MIT — see [LICENSE](LICENSE). Third-party crates keep their own licences; `dcraw`

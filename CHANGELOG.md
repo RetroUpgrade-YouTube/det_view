@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.0.12 - 2026-12-02
+
+### Added
+- **Lossy WebP.** The quality slider now applies to WebP as well as JPEG; the previous
+  encoder could only write WebP losslessly, which made the slider a lie for that format.
+  A 324 KB PNG converts to a 45 KB WebP at quality 90.
+
+### Fixed
+- **Pre-loading threw away its own work.** Every selection change replaced the channel the
+  prefetched images were arriving on, so moving quickly through a folder discarded exactly
+  the decodes that were meant to make it feel instant. A batch in flight now finishes
+  before a new one is started.
+
+### Documentation
+- **Manual regenerated** for 1.0.12: full screen, the details view, the properties dialog
+  with EXIF removal, conversion with quality, the cancellable progress dialog, the Tools
+  cache dialog and the current keyboard shortcuts.
+- **Detlef Amend is credited** in the manual and the README for beta testing and product
+  direction.
+
 ## 1.0.11 - 2026-12-02
 
 ### Fixed

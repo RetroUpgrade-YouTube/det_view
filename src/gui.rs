@@ -556,6 +556,9 @@ impl App {
     /// that makes the old viewer feel instant.
     fn prefetch_around(&mut self, centre: usize) {
         if self.prefetched_for == Some(centre) { return; }
+        // a batch already in flight: let it land, and schedule again on the next move
+        // (overwriting the receiver used to discard the results that were being decoded)
+        if self.prefetch_rx.is_some() { return; }
         self.prefetched_for = Some(centre);
         if self.thumbs.is_empty() { return; }
         let lo = centre.saturating_sub(2);
@@ -806,6 +809,13 @@ impl App {
                 let img = match legacy::load_any(src) { Ok(i) => i, Err(_) => { failed += 1; continue } };
                 let rgb = img.to_rgb8();
                 let saved = (|| -> Result<(), String> {
+                    if image_fmt == image::ImageFormat::WebP {
+                        // the image crate only writes WebP losslessly; libwebp honours the slider
+                        let rgba = image::DynamicImage::ImageRgb8(rgb.clone()).to_rgba8();
+                        let enc = webp::Encoder::from_rgba(&rgba, rgba.width(), rgba.height());
+                        let mem = enc.encode(quality as f32);
+                        return std::fs::write(&dst, &*mem).map_err(|e| e.to_string());
+                    }
                     let mut f = std::fs::File::create(&dst).map_err(|e| e.to_string())?;
                     if image_fmt == image::ImageFormat::Jpeg {
                         let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut f, quality);
@@ -1800,7 +1810,7 @@ impl App {
                     ui.end_row();
                 });
                 ui.label(egui::RichText::new("An empty folder converts beside the originals.").weak());
-                ui.label(egui::RichText::new("Quality applies to JPG; WebP is written losslessly by the encoder we use.").weak());
+                ui.label(egui::RichText::new("Quality applies to JPG and WebP.").weak());
                 ui.label(egui::RichText::new("PCX and TGA are read-only here; DNG needs a raw encoder, so TIFF is the archival choice.").weak());
                 ui.separator();
                 ui.horizontal(|ui| {

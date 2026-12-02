@@ -388,7 +388,15 @@ fn cmd_convert(src: &Path, dst: &Path, depth: &str) -> Result<(), String> {
     let img = legacy::load_any(src)?;
     let img = match depth.is_empty() { true => img, false => image::DynamicImage::ImageRgb8(depth::apply(&img, depth)?) }; // alpha lands on white when flattened
     if !depth.is_empty() { println!("depth applied: {}", depth); }
-    img.save(dst).map_err(|e| e.to_string())?;
+    if ext == "webp" {
+        // lossy by default here; the GUI dialog exposes the quality
+        let rgba = img.to_rgba8();
+        let enc = webp::Encoder::from_rgba(&rgba, rgba.width(), rgba.height());
+        let mem = enc.encode(90.0);
+        std::fs::write(dst, &*mem).map_err(|e| e.to_string())?;
+    } else {
+        img.save(dst).map_err(|e| e.to_string())?;
+    }
     let sz = std::fs::metadata(dst).map(|m| m.len()).unwrap_or(0);
     println!("{} -> {} ({}x{}, {} bytes)", src.display(), dst.display(), img.width(), img.height(), sz);
     Ok(())
