@@ -109,7 +109,10 @@ struct App {
     sheet_name: String,
     sheet_dir: String,
     show_about: bool,
+    props_tab: u8,
     view_zoom: f32,
+    dark_ui: bool,
+    show_hud: bool,
     enlarge_small: bool,
     bg_task: Option<std::sync::mpsc::Receiver<(String, Option<PathBuf>)>>,
     bg_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -223,7 +226,10 @@ impl App {
             sheet_name: "sheet_###.png".to_string(),
             sheet_dir: String::new(),
             show_about: false,
+            props_tab: 0,
             view_zoom: 1.0,
+            dark_ui: true,
+            show_hud: false,
             enlarge_small: true,
             bg_task: None,
             bg_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -316,7 +322,9 @@ impl App {
             app.show_labels = true;
         }
         if std::env::args().any(|a| a == "--fullscreen") {
+            // full screen means the image, not the browser with the toolbar still on
             app.full_screen = true;
+            app.view_mode = true;
             app.full_screen_applied = false;
         }
         // egui's default bar is a thin overlay that fades away; a browser needs a
@@ -1022,6 +1030,12 @@ impl App {
         if let Some(p) = goto { self.scan(p); }
     }
 
+    /// Caption size follows the thumbnail size, so zooming in also makes the text
+    /// under the thumbnails readable instead of staying at 10 px.
+    fn caption_px(cell: f32) -> f32 {
+        (cell * 0.085).clamp(9.5, 20.0)
+    }
+
     /// A small drawn icon: a folder or a drive. Text glyphs are unreliable across
     /// fonts, so these are painted shapes.
     fn draw_icon(ui: &mut egui::Ui, kind: u8) {
@@ -1205,6 +1219,7 @@ enum Act {
 }
 
 enum Dlg {
+    Props,
     Convert,
     OpenFolder(String),
     SheetOptions,
@@ -1281,6 +1296,20 @@ impl App {
                     let key = p.file_name().map(|f| f.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
                     let cur = self.descripts.get(&key).cloned().unwrap_or_default();
                     self.dlg = Some(Dlg::Describe(cur));
+                }
+            }
+            Act::Convert => {
+                self.dlg = Some(Dlg::Convert);
+            }
+            Act::OpenFolder => {
+                // "Open" should mean open a folder - Open and Preview were the same
+                // thing before (Detlef)
+                self.dlg = Some(Dlg::OpenFolder(self.root.display().to_string()));
+            }
+            Act::Props => {
+                if self.sel_path().is_some() {
+                    self.props_tab = 0;
+                    self.dlg = Some(Dlg::Props);
                 }
             }
             Act::Convert => {
@@ -1371,6 +1400,10 @@ impl App {
 
     /// Dialog windows: rename, copy/move to, describe, delete confirm, options.
     fn show_dialogs(&mut self, ctx: &egui::Context) {
+        if matches!(self.dlg, Some(Dlg::Props)) {
+            self.show_props_dialog(ctx);
+            return;
+        }
         if matches!(self.dlg, Some(Dlg::Convert)) {
             self.show_convert_dialog(ctx);
             return;
@@ -1389,7 +1422,7 @@ impl App {
             let mut commit = false;
             let mut buf = match &d {
                 Dlg::Rename(s) | Dlg::CopyTo(s) | Dlg::MoveTo(s) | Dlg::Describe(s) | Dlg::OpenFolder(s) => s.clone(),
-                Dlg::ConfirmDelete | Dlg::RenameSeries | Dlg::SheetOptions | Dlg::Convert => String::new(),
+                Dlg::ConfirmDelete | Dlg::RenameSeries | Dlg::SheetOptions | Dlg::Convert | Dlg::Props => String::new(),
             };
             let title = match &d {
                 Dlg::RenameSeries => "Rename series",
@@ -1397,6 +1430,7 @@ impl App {
                 Dlg::Rename(_) => "Rename",
                 Dlg::OpenFolder(_) => "Open folder",
                 Dlg::Convert => "Format conversion",
+                Dlg::Props => "Image properties",
                 Dlg::CopyTo(_) => "Copy To...",
                 Dlg::MoveTo(_) => "Move To...",
                 Dlg::Describe(_) => "Describe...",
@@ -1410,6 +1444,8 @@ impl App {
                         ui.label(egui::RichText::new("(the original uses the recycle bin; this does not)").small().weak());
                     }
                     Dlg::Convert => {}
+                    Dlg::Props => {}
+                    Dlg::Props => {}
                     Dlg::OpenFolder(_) => {
                         let target = PathBuf::from(buf.trim());
                         if target.is_dir() {
@@ -1444,6 +1480,7 @@ impl App {
             if cancel { keep = false; }
             if commit {
                 match d {
+                    Dlg::Props => {}
                     Dlg::Convert => { self.do_convert(); }
                     Dlg::OpenFolder(_) => {
                         let target = PathBuf::from(buf.trim());
@@ -1551,6 +1588,120 @@ impl App {
     /// Contact sheet options: thumbnail size, columns, images per sheet, file name
     /// (with a # counter) and output folder.
     /// Format conversion dialog, mirroring the right-click Convert of the original.
+    /// Image properties: a preview and the file facts on one tab, EXIF on a second that
+    /// only appears when the file records any. Erase EXIF works on JPEGs.
+    fn show_props_dialog(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.sel_path() else { self.dlg = None; return };
+        let e = if let Some(c) = self.exif_cache.get(&path) { c.clone() } else {
+            let got = legacy::exif::summary_from_path(&path);
+            self.exif_cache.insert(path.clone(), got.clone());
+            got
+        };
+        let has_exif = !e.make.is_empty() || !e.model.is_empty() || e.iso > 0 || e.f_number > 0.0;
+        let md = std::fs::metadata(&path).ok();
+        let bytes = md.as_ref().map(|m| m.len()).unwrap_or(0);
+        let created = md.as_ref().and_then(|m| m.created().ok())
+            .map(|t| t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)).unwrap_or(0);
+        let modified = md.as_ref().and_then(|m| m.modified().ok())
+            .map(|t| t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)).unwrap_or(0);
+        let dims = self.thumbs.get(self.selected.unwrap_or(0)).map(|t| t.dims).unwrap_or((0, 0));
+        let thumb_tex = self.thumbs.get(self.selected.unwrap_or(0)).and_then(|t| t.tex.clone());
+        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let is_jpeg = path.extension().map(|x| {
+            let x = x.to_string_lossy().to_ascii_lowercase();
+            x == "jpg" || x == "jpeg"
+        }).unwrap_or(false);
+        let mut win_open = true;
+        let mut close_btn = false;
+        let mut want_convert = false;
+        let mut erase = false;
+        egui::Window::new("Image properties").collapsible(false).resizable(false)
+            .default_pos([240.0, 140.0]).open(&mut win_open).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.props_tab, 0, "Info");
+                    if has_exif && ui.selectable_value(&mut self.props_tab, 1, "EXIF").clicked() {}
+                    if !has_exif { self.props_tab = 0; }
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    // little preview, like Photoshop's File Information
+                    match &thumb_tex {
+                        Some(tex) => {
+                            let size = egui::vec2(160.0, 120.0);
+                            ui.add(egui::Image::new((tex.id(), tex.size_vec2())).max_size(size));
+                        }
+                        None => { ui.allocate_space(egui::vec2(160.0, 120.0)); }
+                    }
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new(name.clone()).strong());
+                        egui::Grid::new("props_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                            if self.props_tab == 0 {
+                                ui.label("Pixel size");
+                                ui.label(format!("{} x {}", dims.0, dims.1));
+                                ui.end_row();
+                                ui.label("File size");
+                                ui.label(if bytes >= 1_048_576 { format!("{:.2} MB", bytes as f64 / 1_048_576.0) }
+                                          else { format!("{} KB", (bytes / 1024).max(1)) });
+                                ui.end_row();
+                                ui.label("Created");
+                                ui.label(fmt_time(created));
+                                ui.end_row();
+                                ui.label("Modified");
+                                ui.label(fmt_time(modified));
+                                ui.end_row();
+                                ui.label("Folder");
+                                ui.label(path.parent().map(|p| p.display().to_string()).unwrap_or_default());
+                                ui.end_row();
+                            } else {
+                                ui.label("Camera");
+                                ui.label(camera_label(&e));
+                                ui.end_row();
+                                ui.label("Lens");
+                                ui.label(&e.lens);
+                                ui.end_row();
+                                ui.label("ISO");
+                                ui.label(if e.iso > 0 { e.iso.to_string() } else { String::new() });
+                                ui.end_row();
+                                ui.label("Aperture");
+                                ui.label(fmt_aperture(&e));
+                                ui.end_row();
+                                ui.label("Shutter");
+                                ui.label(fmt_shutter(&e));
+                                ui.end_row();
+                                ui.label("Focal length");
+                                ui.label(fmt_focal(&e));
+                                ui.end_row();
+                                ui.label("Taken");
+                                ui.label(&e.date);
+                                ui.end_row();
+                            }
+                        });
+                    });
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Convert to...").clicked() { want_convert = true; }
+                    if ui.add_enabled(is_jpeg && has_exif, egui::Button::new("Remove EXIF"))
+                        .on_hover_text("strips the EXIF block; JPEG only, the image data is untouched")
+                        .clicked() { erase = true; }
+                    if ui.button("Close").clicked() { close_btn = true; }
+                });
+            });
+        if close_btn { win_open = false; }
+        if want_convert { self.dlg = Some(Dlg::Convert); return; }
+        if erase {
+            match legacy::exif::strip_app1(&path) {
+                Ok(n) if n > 0 => {
+                    self.exif_cache.remove(&path);
+                    self.status = format!("removed EXIF ({} bytes)", n);
+                }
+                Ok(_) => self.status = "no EXIF block found".into(),
+                Err(e) => self.status = format!("EXIF removal failed: {e}"),
+            }
+        }
+        if !win_open { self.dlg = None; }
+    }
+
     fn show_convert_dialog(&mut self, ctx: &egui::Context) {
         let mut open = true;
         let mut ok = false;
@@ -1864,6 +2015,14 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // dark/light/auto - egui's own built-in themes; auto follows the system theme (toggle ours)
         let sys_dark = matches!(ctx.system_theme(), Some(egui::Theme::Dark));
+        // tiles must follow the theme actually in use, not the selected mode: with
+        // "auto" on a bright system the window was light and the tiles dark (Detlef)
+        self.dark_ui = match self.theme_mode {
+            1 => true,
+            2 => false,
+            3 => true,
+            _ => sys_dark,
+        };
         let want_key = (self.theme_mode, sys_dark);
         if self.theme_key != Some(want_key) {
             ctx.set_visuals(match self.theme_mode {
@@ -1893,9 +2052,12 @@ impl eframe::App for App {
         if self.full_screen != self.full_screen_applied {
             self.full_screen_applied = self.full_screen;
             // a full screen image should be only the image: no frame, no buttons
-            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(!self.full_screen));
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.full_screen));
             self.view_zoom = 1.0;
+        }
+        if self.full_screen {
+            // re-assert every frame: Windows can put the frame back on the transition
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
         }
         self.drain(ctx);
 
@@ -2120,11 +2282,25 @@ impl eframe::App for App {
         }
 
         if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::ArrowDown)) {
+            let shift = ctx.input(|i| i.modifiers.shift);
+            let from = self.selected;
             self.step(1);
+            if shift {
+                if let (Some(a), Some(b)) = (from, self.selected) {
+                    for k in a.min(b)..=a.max(b) { self.sel_set.insert(k); }
+                }
+            }
             self.last_advance = Instant::now();
         }
         if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::ArrowUp)) {
+            let shift = ctx.input(|i| i.modifiers.shift);
+            let from = self.selected;
             self.step(-1);
+            if shift {
+                if let (Some(a), Some(b)) = (from, self.selected) {
+                    for k in a.min(b)..=a.max(b) { self.sel_set.insert(k); }
+                }
+            }
             self.last_advance = Instant::now();
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -2142,8 +2318,24 @@ impl eframe::App for App {
                 self.full_screen = false;
             }
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Enter)) && self.selected.is_some() {
-            self.view_mode = true;
+        if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+            if self.full_screen {
+                // RETURN leaves full screen and returns to the grid (Detlef)
+                self.full_screen = false;
+                self.view_mode = false;
+            } else if self.selected.is_some() {
+                self.view_mode = true;
+                self.full_screen = true;
+            }
+        }
+        // ---- 4: PAGE UP / PAGE DOWN walk the folder, the ACDSee legacy keys ----
+        if ctx.input(|i| i.key_pressed(egui::Key::PageDown)) {
+            self.step(1);
+            self.last_advance = Instant::now();
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::PageUp)) {
+            self.step(-1);
+            self.last_advance = Instant::now();
         }
         if ctx.input(|i| i.key_pressed(egui::Key::F)) {
             self.fit = !self.fit;
@@ -2197,6 +2389,7 @@ impl eframe::App for App {
                     .and_then(|t| t.path.file_name())
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_default();
+                if !self.full_screen {
                 egui::TopBottomPanel::top("viewbar").show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         if ui.button("<- grid  (Esc)").clicked() {
@@ -2221,6 +2414,7 @@ impl eframe::App for App {
                         }
                     });
                 });
+                } // end of the "not full screen" view bar
                 egui::CentralPanel::default().show(ctx, |ui| {
                     // Mouse wheel steps through images in view/full-screen mode: the
                     // fastest way to cull, and it does not fight a zoomed image because
@@ -2635,15 +2829,39 @@ impl eframe::App for App {
                 let avail = ui.available_width();
                 let cols = ((avail / (cell + 12.0)).floor() as usize).max(1);
                 egui::Grid::new("grid").spacing([8.0, 8.0]).show(ui, |ui| {
+                    // subfolders first, as tiles, so the grid shows the whole folder
+                    let mut slot = 0usize;
+                    let mut goto_dir: Option<PathBuf> = None;
+                    for d in self.dirs.clone() {
+                        if slot % cols == 0 && slot > 0 { ui.end_row(); }
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(cell, cell), egui::Sense::click());
+                        let bg = if self.dark_ui { egui::Color32::from_gray(30) } else { egui::Color32::from_gray(224) };
+                        ui.painter().rect_filled(rect, 3.0, bg);
+                        let icon = egui::Rect::from_center_size(rect.center() - egui::vec2(0.0, 10.0), egui::vec2(cell * 0.34, cell * 0.26));
+                        ui.painter().rect_filled(icon, 3.0, egui::Color32::from_rgb(214, 178, 92));
+                        let name = d.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                        let mut label = name.clone();
+                        let max_chars = ((cell / 6.2) as usize).max(8);
+                        if label.chars().count() > max_chars { label = label.chars().take(max_chars.saturating_sub(2)).collect::<String>() + ".."; }
+                        ui.painter().text(egui::pos2(rect.center().x, rect.bottom() - 8.0), egui::Align2::CENTER_CENTER,
+                            label, egui::FontId::proportional(Self::caption_px(cell)),
+                            if self.dark_ui { egui::Color32::from_gray(225) } else { egui::Color32::from_gray(35) });
+                        if resp.clicked() { goto_dir = Some(d.clone()); }
+                        if resp.double_clicked() { self.scan(d.clone()); }
+                        slot += 1;
+                    }
+                    if let Some(d) = goto_dir.take() { self.scan(d); }
+                    let dir_slots = self.dirs.len();
                     for (i, t) in self.thumbs.iter().enumerate() {
-                        if (i + 1) % cols == 1 && i > 0 {
+                        let slot_i = i + dir_slots;
+                        if slot_i % cols == 0 && slot_i > 0 {
                             ui.end_row();
                         }
                         // uniform cells keep the rows aligned regardless of aspect ratio
                         let (rect, resp) = ui.allocate_exact_size(egui::vec2(cell, cell), egui::Sense::click());
                         // tiles follow the theme: black blocks look heavy in the light
                         // theme, so light theme gets light grey tiles (see README wishlist)
-                        let dark_tiles = self.theme_mode != 2;
+                        let dark_tiles = self.dark_ui;
                         let bg = if is_sel_now(i, &self.sel_set, self.selected) {
                             if dark_tiles { egui::Color32::from_rgb(38, 52, 74) }
                             else { egui::Color32::from_rgb(205, 220, 240) }
@@ -2698,14 +2916,14 @@ impl eframe::App for App {
                                 egui::pos2(rect.center().x, rect.bottom() - 30.0),
                                 egui::Align2::CENTER_CENTER,
                                 format!("{} KB", kb),
-                                egui::FontId::proportional(10.5),
+                                egui::FontId::proportional(Self::caption_px(cell)),
                                 c_size,
                             );
                             clipped.text(
                                 egui::pos2(rect.center().x, rect.bottom() - 19.0),
                                 egui::Align2::CENTER_CENTER,
                                 format!("{}x{}", t.dims.0, t.dims.1),
-                                egui::FontId::proportional(10.0),
+                                egui::FontId::proportional((Self::caption_px(cell) - 1.0).max(8.5)),
                                 c_dims,
                             );
                             let mut nm = t.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -2717,7 +2935,7 @@ impl eframe::App for App {
                                 egui::pos2(rect.center().x, rect.bottom() - 6.0),
                                 egui::Align2::CENTER_CENTER,
                                 nm,
-                                egui::FontId::proportional(9.5),
+                                egui::FontId::proportional((Self::caption_px(cell) - 1.5).max(8.0)),
                                 c_name,
                             );
                         }

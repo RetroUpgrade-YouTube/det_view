@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.0.10 - 2026-12-02
+
+### Fixed
+- **"Auto" colour scheme on a bright system gave dark thumbnails**: tiles follow the
+  theme actually in use now, not the selected mode.
+- **Full screen is the image, nothing else.** No window frame, no toolbar, no hint strip.
+  The frame is re-asserted every frame because Windows restored it on the transition, and
+  `--fullscreen` showed the browser with its toolbar instead of the picture.
+
+### Added
+- **RETURN** opens the selected image full screen, and leaves full screen again.
+- **PAGE UP / PAGE DOWN** walk the folder (the classic ACDSee keys).
+- **SHIFT + cursor** extends the selection in both the thumbnail and details views.
+- **Subfolders appear as tiles** in the thumbnail grid.
+- **Captions scale with the thumbnails**, so the text stays readable when you zoom in.
+- **Image properties dialog**: a preview with pixel size, file size, created and modified
+  dates, and a second tab with the EXIF data that only appears when the file has any.
+  It has a **Convert to...** button and **Remove EXIF**, which strips the EXIF block from
+  a JPEG without touching the image data.
+
 ## 1.0.9 - 2026-12-01
 
 ### Fixed
