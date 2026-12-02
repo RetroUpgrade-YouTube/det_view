@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.0.11 - 2026-12-02
+
+### Fixed
+- **Right-click did not select the image under the cursor**, so Properties and the other
+  context commands acted on the previously selected file - or on nothing. Right-click now
+  selects first, in both views.
+- **Context menu Open shows the image full screen** instead of in the windowed viewer.
+- **Details view: multi-select works** (SHIFT extends from the anchor, CTRL toggles), the
+  scroll bar sits at the pane edge, folders show the folder icon instead of `[dir]`, and
+  the context menu works there too.
+- **Returning from full screen leaves that image selected.**
+- **Switching between thumbnails and details centres the current image** instead of
+  leaving the view scrolled somewhere else.
+
+### Added
+- **`..` entry** at the top of both views to step up one folder.
+- **CTRL+C / CTRL+V** put the selection on the Windows clipboard as real files (CF_HDROP),
+  so it can be pasted in Explorer, and paste files copied in Explorer into this folder.
+  Paste never overwrites silently - it adds `(2)`, `(3)` like Explorer.
+- **Tools ▸ Cache** dialog: thumbnail cache on/off, size on disk, purge.
+- **Help ▸ Keyboard shortcuts** page.
+
+### Removed
+- **"folder -> png"** toolbar button - Convert to... covers it.
+- The cache checkbox, purge button and Database menu were folded into Tools ▸ Cache.
+
 ## 1.0.10 - 2026-12-02
 
 ### Fixed

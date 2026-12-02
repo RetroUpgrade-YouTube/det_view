@@ -129,6 +129,14 @@ impl Cache {
         n
     }
 
+    /// Where the cache lives, for the Cache dialog.
+    pub fn dir_hint() -> String {
+        let base = std::env::var("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir());
+        base.join("det_view").join("thumbs").display().to_string()
+    }
+
     pub fn stats(&self) -> (usize, u64) {
         let mut n = 0;
         let mut bytes = 0;

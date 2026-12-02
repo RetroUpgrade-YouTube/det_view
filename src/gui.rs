@@ -25,6 +25,9 @@ mod lightbox;
 #[path = "settings.rs"]
 mod settings;
 
+#[path = "clipboard.rs"]
+mod clipboard;
+
 const THUMB_MAX: u32 = 512;
 
 const EXTS: &[&str] = &[
@@ -90,6 +93,9 @@ struct App {
     lb_sel: std::collections::BTreeSet<usize>,
     dir_edit: Option<(PathBuf, String)>,
     view_list: bool,
+    list_anchor: Option<usize>,
+    scroll_to_sel: bool,
+    was_list: bool,
     conv_fmt: String,
     conv_dir: String,
     conv_overwrite: u8,
@@ -109,6 +115,8 @@ struct App {
     sheet_name: String,
     sheet_dir: String,
     show_about: bool,
+    show_keys: bool,
+    show_cache: bool,
     props_tab: u8,
     view_zoom: f32,
     dark_ui: bool,
@@ -207,6 +215,9 @@ impl App {
             lb_sel: std::collections::BTreeSet::new(),
             dir_edit: None,
             view_list: false,
+            list_anchor: None,
+            scroll_to_sel: false,
+            was_list: false,
             conv_fmt: "png".to_string(),
             conv_dir: String::new(),
             conv_overwrite: 0,
@@ -226,6 +237,8 @@ impl App {
             sheet_name: "sheet_###.png".to_string(),
             sheet_dir: String::new(),
             show_about: false,
+            show_keys: false,
+            show_cache: false,
             props_tab: 0,
             view_zoom: 1.0,
             dark_ui: true,
@@ -978,31 +991,73 @@ impl App {
         }
         if !asc { rows.reverse(); }
 
+        let mut ctx_menu_convert = false;
+        let mut ctx_menu_props = false;
+        let mut anchor: Option<usize> = self.list_anchor;
         egui::ScrollArea::vertical()
+            .auto_shrink([false, false]) // bar at the pane edge, not hugging the last column
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
             .show(ui, |ui| {
                 egui::Grid::new("detail_rows").striped(true).num_columns(12).spacing([18.0, 3.0]).show(ui, |ui| {
+                    // ".." first, so the parent folder is always reachable
+                    if let Some(parent) = self.root.parent().map(|p| p.to_path_buf()) {
+                        let up = ui.horizontal(|ui| {
+                            Self::draw_icon(ui, 0);
+                            ui.selectable_label(false, "..")
+                        }).inner;
+                        if up.clicked() { goto = Some(parent.clone()); }
+                        if up.double_clicked() { goto = Some(parent); }
+                        for col in 1..12 { if cols[col] { ui.label(""); } }
+                        ui.end_row();
+                    }
                     for d in &self.dirs {
                         let name = d.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                        if ui.selectable_label(false, format!("[dir]  {}", name)).clicked() {
-                            goto = Some(d.clone());
-                        }
+                        let resp = ui.horizontal(|ui| {
+                            Self::draw_icon(ui, 0);
+                            ui.selectable_label(false, name.clone())
+                        }).inner;
+                        if resp.clicked() { goto = Some(d.clone()); }
+                        if resp.double_clicked() { goto = Some(d.clone()); }
                         for col in 1..12 { if cols[col] { ui.label(""); } }
                         ui.end_row();
                     }
                     for (i, name, bytes, modified, ext, dims, desc, ex) in &rows {
                         let sel = is_sel_now(*i, &self.sel_set, self.selected);
                         let resp = ui.selectable_label(sel, name.clone());
+                        if sel && self.scroll_to_sel {
+                            // keep the current image in sight when switching views
+                            ui.scroll_to_rect(resp.rect, Some(egui::Align::Center));
+                            self.scroll_to_sel = false;
+                        }
                         if resp.clicked() {
                             let mods = ui.input(|ii| ii.modifiers);
-                            if mods.command {
+                            if mods.shift {
+                                // shift extends from the anchor, as in every file list
+                                let a = anchor.unwrap_or(*i);
+                                self.sel_set.clear();
+                                for k in a.min(*i)..=a.max(*i) { self.sel_set.insert(k); }
+                            } else if mods.command {
                                 if self.sel_set.contains(i) { self.sel_set.remove(i); } else { self.sel_set.insert(*i); }
+                                anchor = Some(*i);
                             } else {
                                 self.sel_set.clear();
                                 self.sel_set.insert(*i);
+                                anchor = Some(*i);
                             }
                             self.selected = Some(*i);
                         }
+                        // right-click selects before the menu opens
+                        if resp.secondary_clicked() && !sel {
+                            self.selected = Some(*i);
+                            self.sel_set.clear();
+                            self.sel_set.insert(*i);
+                            anchor = Some(*i);
+                        }
+                        resp.context_menu(|ui| {
+                            if ui.button("Open").clicked() { open_img = Some(*i); ui.close_menu(); }
+                            if ui.button("Convert to...").clicked() { ctx_menu_convert = true; ui.close_menu(); }
+                            if ui.button("Properties...").clicked() { ctx_menu_props = true; ui.close_menu(); }
+                        });
                         if resp.double_clicked() { open_img = Some(*i); }
                         if cols[1] { ui.label(format!("{} KB", (bytes / 1024).max(1))); }
                         if cols[2] { ui.label(egui::RichText::new(ext).color(weak_col)); }
@@ -1022,9 +1077,13 @@ impl App {
                     }
                 });
             });
+        self.list_anchor = anchor;
+        if ctx_menu_convert { self.dlg = Some(Dlg::Convert); }
+        if ctx_menu_props { self.props_tab = 0; self.dlg = Some(Dlg::Props); }
         if let Some(i) = open_img {
             self.selected = Some(i);
             self.view_mode = true;
+            self.full_screen = true;
             self.full_screen = true;
         }
         if let Some(p) = goto { self.scan(p); }
@@ -1215,7 +1274,7 @@ enum Act {
     CopyTo, MoveTo, Rename, Describe, Props,
     NewFolder, Refresh, Thumb(u32), Options,
     Sheet, Gallery, Lightbox, Levels, Plugins, CacheStats,
-    About, Exit, AutoRefresh, Associate, OpenFolder, Convert,
+    About, Exit, AutoRefresh, Associate, OpenFolder, Convert, Shortcuts, Cache,
 }
 
 enum Dlg {
@@ -1371,6 +1430,12 @@ impl App {
             Act::CacheStats => {
                 let (n, b) = self.cache.stats();
                 self.status = format!("cache: {} files, {:.1} MiB", n, b as f64 / 1_048_576.0);
+            }
+            Act::Shortcuts => {
+                self.show_keys = true;
+            }
+            Act::Cache => {
+                self.show_cache = true;
             }
             Act::About => {
                 self.show_about = true;
@@ -1783,6 +1848,67 @@ impl App {
         }
     }
 
+    /// Tools > Cache: the settings that used to be loose on the toolbar, plus the
+    /// statistics that used to hide under a Database menu.
+    fn show_cache_window(&mut self, ctx: &egui::Context) {
+        if !self.show_cache { return; }
+        let mut open = true;
+        egui::Window::new("Cache").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
+            let mut on = self.cache.enabled;
+            if ui.checkbox(&mut on, "Cache thumbnails to disk").changed() {
+                self.cache = cache::Cache::new(on);
+                let root = self.root.clone();
+                self.scan(root);
+            }
+            ui.separator();
+            let (files, bytes) = self.cache.stats();
+            ui.label(format!("{} files, {:.1} MiB on disk", files, bytes as f64 / 1_048_576.0));
+            ui.label(egui::RichText::new(cache::Cache::dir_hint()).weak());
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Purge now").clicked() {
+                    let n = self.cache.purge();
+                    self.status = format!("purged {} thumbs", n);
+                }
+                if ui.button("Close").clicked() { self.show_cache = false; }
+            });
+        });
+        if !open { self.show_cache = false; }
+    }
+
+    /// Help > Keyboard shortcuts.
+    fn show_keys_window(&mut self, ctx: &egui::Context) {
+        if !self.show_keys { return; }
+        let mut open = true;
+        egui::Window::new("Keyboard shortcuts").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
+            egui::Grid::new("keys").num_columns(2).spacing([18.0, 4.0]).striped(true).show(ui, |ui| {
+                for (k, what) in [
+                    ("Arrow keys", "move the selection / previous and next image"),
+                    ("Shift + arrows", "extend the selection"),
+                    ("PAGE UP / PAGE DOWN", "previous / next image"),
+                    ("RETURN", "open full screen, and return to the grid"),
+                    ("ESC", "leave full screen or close a dialog"),
+                    ("Mouse wheel", "previous / next image in full screen"),
+                    ("CTRL + wheel", "zoom in full screen"),
+                    ("+ / -", "zoom in and out"),
+                    ("C", "zoom 100% (fit toggles)"),
+                    ("CTRL+C / CTRL+V", "copy and paste files"),
+                    ("F2", "rename"),
+                    ("Delete", "delete the selection"),
+                    ("F5", "refresh the folder"),
+                    ("CTRL+A", "select all"),
+                ] {
+                    ui.label(egui::RichText::new(k).strong());
+                    ui.label(what);
+                    ui.end_row();
+                }
+            });
+            ui.separator();
+            ui.label(egui::RichText::new("Right-click for file operations: convert, properties, copy, move, delete.").weak());
+        });
+        if !open { self.show_keys = false; }
+    }
+
     fn show_about_window(&mut self, ctx: &egui::Context) {
         if !self.show_about { return; }
         let mut open = true;
@@ -1981,11 +2107,10 @@ impl App {
                 if ui.button("Convert selection to...").clicked() { act = Some(Act::Convert); ui.close_menu(); }
                 if ui.button("Associate image types with DET_VIEW...").clicked() { act = Some(Act::Associate); ui.close_menu(); }
             });
-            // the decoder list is part of About now (Detlef: no menu of its own)
-            ui.menu_button("Database", |ui| {
-                if ui.button("Cache Statistics").clicked() { act = Some(Act::CacheStats); ui.close_menu(); }
-            });
+            // the decoder list is part of About now; cache lives under Tools
             ui.menu_button("Help", |ui| {
+                if ui.button("Keyboard shortcuts").clicked() { act = Some(Act::Shortcuts); ui.close_menu(); }
+                ui.separator();
                 if ui.button("About DET_VIEW").clicked() { act = Some(Act::About); ui.close_menu(); }
             });
         });
@@ -2014,6 +2139,11 @@ impl eframe::App for App {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // dark/light/auto - egui's own built-in themes; auto follows the system theme (toggle ours)
+        if self.was_list != self.view_list {
+            // switching views keeps the selection in sight (Detlef)
+            self.was_list = self.view_list;
+            self.scroll_to_sel = true;
+        }
         let sys_dark = matches!(ctx.system_theme(), Some(egui::Theme::Dark));
         // tiles must follow the theme actually in use, not the selected mode: with
         // "auto" on a bright system the window was light and the tiles dark (Detlef)
@@ -2328,6 +2458,42 @@ impl eframe::App for App {
                 self.full_screen = true;
             }
         }
+        // CTRL+C puts the selection on the Windows clipboard as real files, so it can be
+        // pasted in Explorer; CTRL+V copies whatever Explorer has into this folder
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::C)) {
+            let files = self.sel_paths();
+            if !files.is_empty() {
+                let ok = clipboard::set_files(&files);
+                self.status = if ok {
+                    format!("copied {} file(s) to the clipboard", files.len())
+                } else {
+                    "could not write the clipboard".to_string()
+                };
+            }
+        }
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::V)) {
+            let files = clipboard::get_files();
+            if !files.is_empty() {
+                let (mut done, mut failed) = (0usize, 0usize);
+                for src in files {
+                    let Some(name) = src.file_name() else { failed += 1; continue };
+                    let mut dst = self.root.join(name);
+                    // never silently overwrite: add a counter like Explorer does
+                    let mut n = 2;
+                    while dst.exists() {
+                        let stem = std::path::Path::new(name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                        let ext = std::path::Path::new(name).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+                        dst = self.root.join(format!("{} ({}){}", stem, n, ext));
+                        n += 1;
+                        if n > 999 { break; }
+                    }
+                    if std::fs::copy(&src, &dst).is_ok() { done += 1; } else { failed += 1; }
+                }
+                self.status = format!("pasted {} file(s){}", done, if failed > 0 { format!(", {failed} failed") } else { String::new() });
+                let root = self.root.clone();
+                self.scan(root);
+            }
+        }
         // ---- 4: PAGE UP / PAGE DOWN walk the folder, the ACDSee legacy keys ----
         if ctx.input(|i| i.key_pressed(egui::Key::PageDown)) {
             self.step(1);
@@ -2544,19 +2710,7 @@ impl eframe::App for App {
                 if ui.button("rotate 90").clicked() {
                     self.rotate_selected();
                 }
-                if ui.button("folder -> png").clicked() {
-                    self.batch_convert();
-                }
-                let mut cache_on = self.cache.enabled;
-                if ui.checkbox(&mut cache_on, "cache").changed() {
-                    self.cache = cache::Cache::new(cache_on);
-                    let root = self.root.clone();
-                    self.scan(root);
-                }
-                if ui.button("purge cache").clicked() {
-                    let n = self.cache.purge();
-                    self.status = format!("purged {} thumbs", n);
-                }
+
                 if ui.button("mirror").clicked() && self.selected.is_some() {
                     self.do_flip_sel(false);
                 }
@@ -2789,9 +2943,12 @@ impl eframe::App for App {
 
         self.show_dialogs(ctx);
         self.show_about_window(ctx);
+        self.show_keys_window(ctx);
+        self.show_cache_window(ctx);
         self.show_progress_dialog(ctx);
 
         let mut ctx_act: Option<Act> = None;
+        let mut open_fs: Option<usize> = None;
         // No right margin: the scroll bar then sits at the window edge like a normal
         // Windows app, instead of floating inside the panel (Detlef, wishlist).
         egui::CentralPanel::default()
@@ -2832,6 +2989,16 @@ impl eframe::App for App {
                     // subfolders first, as tiles, so the grid shows the whole folder
                     let mut slot = 0usize;
                     let mut goto_dir: Option<PathBuf> = None;
+                    if let Some(parent) = self.root.parent().map(|p| p.to_path_buf()) {
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(cell, cell), egui::Sense::click());
+                        let bg = if self.dark_ui { egui::Color32::from_gray(30) } else { egui::Color32::from_gray(224) };
+                        ui.painter().rect_filled(rect, 3.0, bg);
+                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "..",
+                            egui::FontId::proportional((cell * 0.3).clamp(14.0, 40.0)),
+                            if self.dark_ui { egui::Color32::from_gray(200) } else { egui::Color32::from_gray(70) });
+                        if resp.clicked() || resp.double_clicked() { goto_dir = Some(parent); }
+                        slot += 1;
+                    }
                     for d in self.dirs.clone() {
                         if slot % cols == 0 && slot > 0 { ui.end_row(); }
                         let (rect, resp) = ui.allocate_exact_size(egui::vec2(cell, cell), egui::Sense::click());
@@ -2974,9 +3141,19 @@ impl eframe::App for App {
                             self.view_mode = true;
                             self.full_screen = true;
                         }
+                        // right-click selects the tile it is over; without this the menu
+                        // acted on the previous selection ("Properties did nothing")
+                        if resp.secondary_clicked() && !is_sel_now(i, &self.sel_set, self.selected) {
+                            self.selected = Some(i);
+                            self.sel_set.clear();
+                            self.sel_set.insert(i);
+                        }
                         // right-click menu, mirroring the original's file context menu
                         resp.context_menu(|ui| {
-                            if ui.button("Open").clicked() { ctx_act = Some(Act::Open); ui.close_menu(); }
+                            if ui.button("Open").clicked() {
+                                open_fs = Some(i);
+                                ui.close_menu();
+                            }
                             if ui.button("Slide Show").clicked() { ctx_act = Some(Act::SlideShow); ui.close_menu(); }
                             if ui.button("Slide Show Recursive").clicked() { ctx_act = Some(Act::SlideShowRecursive); ui.close_menu(); }
                             ui.separator();
@@ -2998,6 +3175,12 @@ impl eframe::App for App {
                 });
             });
         });
+        if let Some(i) = open_fs {
+            // "Open" from the context menu means full screen, not the windowed viewer
+            self.selected = Some(i);
+            self.view_mode = true;
+            self.full_screen = true;
+        }
         if let Some(a) = ctx_act {
             self.apply_act(a, ctx);
         }
