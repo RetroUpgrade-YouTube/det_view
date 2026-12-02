@@ -14,9 +14,9 @@ This is a new implementation of that workflow: no installer, no plugins, no
 30-second startup, and it runs at the speed of the current machine instead of a
 2001 one.
 
-Measured on a 24-core machine over 60 images: **1975 images/second** (8.0x the
-single-threaded rate), and a 150-image folder opens instantly on the second visit
-thanks to the thumbnail cache.
+Measured on a Ryzen 9 5900X (12 cores, 24 threads) over 60 images:
+**1975 images/second** (8.0x the single-threaded rate), and a 150-image folder opens
+instantly on the second visit thanks to the thumbnail cache.
 
 ## Features
 
