@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.0.14 - 2026-12-03
+
+### Fixed
+- **The transform dialog crashed after applying.** "Turn left" on a large file rotated the
+  full image three times, allocating three complete copies; it is a single rotation now.
+- **Thumbnail captions overlapped the image at small sizes** and the last line was clipped:
+  the tile now grows to hold the caption block instead of shrinking the image into it.
+- **Long folder names spilled outside their tile** - the label is clipped to the tile.
+- **Cursor keys could not move the current image in the thumbnail view.** Moving cleared
+  nothing, so the old multi-selection kept painting itself over the new position.
+- **RETURN in the folder path opened the selected image** instead of navigating.
+- **Clicking a folder that no longer exists crashed** the program; a missing folder is now
+  refused with a message.
+- **The Properties dialog crashed when the folder changed underneath it**; it now closes.
+- Full screen draws without the panel frame.
+
+### Added
+- **Transform in the quick access bar**, replacing the separate rotate 90 / mirror / flip-v
+  buttons.
+- **The transform preview shows the result** of the selected toggles, and the toggles look
+  like buttons.
+- Thumbnail cache statistics moved into Help &gt; About.
+
 ## 1.0.13 - 2026-12-03
 
 ### Fixed

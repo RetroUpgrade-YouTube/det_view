@@ -715,6 +715,10 @@ impl App {
         }
         let cur = self.selected.unwrap_or(0) as i32;
         let next = (cur + delta).rem_euclid(self.thumbs.len() as i32);
+        // a plain move is a single selection: leaving sel_set populated made the
+        // "current" image appear stuck (Detlef)
+        self.sel_set.clear();
+        self.scroll_to_sel = true;
         self.selected = Some(next as usize);
     }
 
@@ -1286,7 +1290,7 @@ impl App {
                         if is_jpeg {
                             (0..3).try_for_each(|_| legacy::exif::rotate_jpeg_file(path).map(|_| ()))
                         } else {
-                            legacy::load_any(path).and_then(|i| i.rotate90().rotate90().rotate90().save(path).map_err(|e| e.to_string()))
+                            legacy::load_any(path).and_then(|i| i.rotate270().save(path).map_err(|e| e.to_string()))
                         }
                     }
                     1 => {
@@ -1882,14 +1886,55 @@ impl App {
                 ui.label(egui::RichText::new(if n > 1 { format!("applies to all {} selected images", n) }
                                              else { "applies to the selected image".to_string() }).weak());
                 ui.add_space(6.0);
-                match &thumb {
-                    Some(tex) => { ui.add(egui::Image::new((tex.id(), tex.size_vec2())).max_size(egui::vec2(220.0, 170.0))); }
-                    None => { ui.allocate_space(egui::vec2(220.0, 170.0)); }
+                let box_size = egui::vec2(220.0, 170.0);
+                let (rect, _) = ui.allocate_exact_size(box_size, egui::Sense::hover());
+                ui.painter().rect_filled(rect, 3.0, egui::Color32::from_gray(24));
+                if let Some(tex) = &thumb {
+                    let (w, h) = (tex.size_vec2().x, tex.size_vec2().y);
+                    // which way round is the result? the toggles compose in order
+                    let mut swap = false;
+                    let (mut a, mut b) = (1.0f32, 0.0f32); // u' = a*u + ... simplified below
+                    let _ = (&mut a, &mut b);
+                    for (i, on) in self.tf_ops.iter().enumerate() {
+                        if *on && (i == 0 || i == 2) { swap = !swap; }
+                    }
+                    let (iw, ih) = if swap { (h, w) } else { (w, h) };
+                    let s = (box_size.x / iw).min(box_size.y / ih).min(if swap { box_size.x / ih } else { 1.0 } * 100.0);
+                    let size = egui::vec2(iw * s.min(box_size.x / iw), ih * s.min(box_size.y / ih));
+                    let target = egui::Rect::from_center_size(rect.center(), size);
+                    // map each source corner to its place in the result
+                    let mut mesh = egui::Mesh::with_texture(tex.id());
+                    let mut corner = |u: f32, v: f32| {
+                        let (mut x, mut y) = (u, v);
+                        for (i, on) in self.tf_ops.iter().enumerate() {
+                            if !*on { continue; }
+                            let (nx, ny) = match i {
+                                0 => (y, 1.0 - x),          // turn left
+                                1 => (1.0 - x, 1.0 - y),    // 180
+                                2 => (1.0 - y, x),          // turn right
+                                3 => (1.0 - x, y),          // mirror horizontal
+                                _ => (x, 1.0 - y),          // mirror vertical
+                            };
+                            x = nx; y = ny;
+                        }
+                        let pos = egui::pos2(
+                            target.min.x + x * target.width(),
+                            target.min.y + y * target.height(),
+                        );
+                        (pos, egui::pos2(u, v))
+                    };
+                    for (u, v) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+                        let (pos, uv) = corner(u, v);
+                        mesh.vertices.push(egui::epaint::Vertex { pos, uv, color: egui::Color32::WHITE });
+                    }
+                    mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+                    ui.painter().add(egui::Shape::mesh(mesh));
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     for (i, label) in ["Turn left", "180", "Turn right", "Mirror H", "Mirror V"].iter().enumerate() {
-                        if ui.selectable_label(self.tf_ops[i], *label).clicked() {
+                        let btn = egui::Button::new(*label).selected(self.tf_ops[i]);
+                        if ui.add(btn).clicked() {
                             self.tf_ops[i] = !self.tf_ops[i];
                         }
                     }
@@ -2750,7 +2795,8 @@ impl eframe::App for App {
                     });
                 });
                 } // end of the "not full screen" view bar
-                egui::CentralPanel::default().show(ctx, |ui| {
+                let frame = if self.full_screen { egui::Frame::none() } else { egui::Frame::central_panel(&ctx.style()) };
+                egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
                     // Mouse wheel steps through images in view/full-screen mode: the
                     // fastest way to cull, and it does not fight a zoomed image because
                     // view mode shows either fit or 1:1, not a pan.
@@ -2887,8 +2933,9 @@ impl eframe::App for App {
                     self.last_advance = Instant::now();
                 }
                 ui.add(egui::Slider::new(&mut self.slide_secs, 0.5..=10.0).suffix("s").show_value(true));
-                if ui.button("rotate 90").clicked() {
-                    self.rotate_selected();
+                if ui.button("transform").on_hover_text("rotate and mirror (Ctrl+J)").clicked() {
+                    self.tf_ops = [false; 5];
+                    if self.sel_path().is_some() { self.dlg = Some(Dlg::Transform); }
                 }
 
                 if ui.button("mirror").clicked() && self.selected.is_some() {
@@ -3160,6 +3207,8 @@ impl eframe::App for App {
                 }
             }
             let cell = self.thumb_px;
+            let cp = Self::caption_px(cell);
+            let tile_h = if self.show_labels { cell + cp * 3.4 + 10.0 } else { cell };
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false]) // fill the panel, so the bar is at the edge
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
@@ -3191,7 +3240,9 @@ impl eframe::App for App {
                         let mut label = name.clone();
                         let max_chars = ((cell / 6.2) as usize).max(8);
                         if label.chars().count() > max_chars { label = label.chars().take(max_chars.saturating_sub(2)).collect::<String>() + ".."; }
-                        ui.painter().text(egui::pos2(rect.center().x, rect.bottom() - 8.0), egui::Align2::CENTER_CENTER,
+                        // clip: a long folder name used to spill outside its tile
+                        let clip = ui.painter().with_clip_rect(rect);
+                        clip.text(egui::pos2(rect.center().x, rect.bottom() - 8.0), egui::Align2::CENTER_CENTER,
                             label, egui::FontId::proportional(Self::caption_px(cell)),
                             if self.dark_ui { egui::Color32::from_gray(225) } else { egui::Color32::from_gray(35) });
                         if resp.clicked() { goto_dir = Some(d.clone()); }
@@ -3206,7 +3257,7 @@ impl eframe::App for App {
                             ui.end_row();
                         }
                         // uniform cells keep the rows aligned regardless of aspect ratio
-                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(cell, cell), egui::Sense::click());
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(cell, tile_h), egui::Sense::click());
                         // tiles follow the theme: black blocks look heavy in the light
                         // theme, so light theme gets light grey tiles (see README wishlist)
                         let dark_tiles = self.dark_ui;
@@ -3222,7 +3273,8 @@ impl eframe::App for App {
                         match &t.tex {
                             Some(tex) => {
                                 // labels need their own strip, otherwise text lands on the image
-                                let label_h = if self.show_labels { 40.0 } else { 0.0 };
+                                let cp = Self::caption_px(cell);
+                                let label_h = if self.show_labels { cp * 3.2 + 8.0 } else { 0.0 };
                                 let area = egui::Rect::from_min_size(
                                     rect.min, egui::vec2(rect.width(), (rect.height() - label_h).max(1.0)));
                                 let s = (area.width() / t.dims.0.max(1) as f32)
