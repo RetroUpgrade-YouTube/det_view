@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.0.13 - 2026-12-03
+
+### Fixed
+- **The window lost its frame for good** once full screen had been used: the title bar, the
+  minimise/maximise/close buttons and the ability to drag the window never came back,
+  because the decorations were switched off and never restored.
+- **Drive roots showed no subfolders in the thumbnail view** - the empty-folder branch
+  returned before drawing the folder tiles, so only the details view listed them.
+- **The folder pane sometimes forgot its subfolders** after a directory read failed; the
+  previous list is now kept.
+- **The first row shifted one column** when only the ".." tile was present.
+- **Caption lines merged at larger thumbnail sizes**; line spacing now scales with the text.
+- **The details view context menu** is the same as the thumbnail one.
+
+### Added
+- **Transform dialog** (right-click &gt; Transform..., or **Ctrl+J**): mini preview plus
+  Turn left, 180, Turn right, Mirror H and Mirror V toggles, applied to the whole selection.
+  JPEG rotations rewrite the EXIF orientation and stay lossless.
+- **The folder path is editable**: type an address and press RETURN.
+- **Buttons look like buttons** - every toolbar control now has a visible face.
+
+### Changed
+- Folder list sorted the way Explorer does, case-insensitively.
+- Thumbnail cache statistics moved into Help &gt; About (they were debug information).
+
+### Removed
+- The ".. up" button - the path field and the ".." tile replace it.
+
 ## 1.0.12 - 2026-12-02
 
 ### Added
