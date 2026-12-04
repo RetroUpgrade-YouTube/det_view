@@ -1,5 +1,45 @@
 # Changelog
 
+## 1.0.15 - 2026-12-04
+
+### Fixed
+- **RETURN in the folder path opened the current image** instead of navigating; no shortcut
+  fires while a text field has focus, which also stops the arrow keys shuffling images
+  behind the Rename and Lightbox dialogs.
+- **The transform dialog crashed when the folder changed**; it now pins its file and closes.
+  Turn left and turn right are mutually exclusive - the last click wins.
+- **Slideshow did nothing but relabel its button**: it now goes full screen and starts on
+  the selection.
+- **RECOVERY and the other Windows system folders** are hidden at a drive root.
+- **Copy / cut / paste** use the Windows clipboard with the whole selection, from the
+  keyboard and from the right-click menu; paste never overwrites silently.
+- **SHIFT + arrows** grow the selection from a fixed anchor instead of dragging two images.
+- **Zooming keeps the selected image on screen**; full screen walks only the selected images.
+- **Clicking empty space clears the selection** (switchable in Options), and right-clicking
+  it offers New Folder, Select all and Refresh.
+- **Whole rows are clickable** in the details view and the folders pane, icon included; the
+  pane scroll bar only appears when it is needed.
+- **A new folder starts with nothing selected.**
+- **Text fields have a visible border** in the light theme.
+- **Contact sheet**: label checkboxes (file name, pixels, file size), the count follows the
+  selection, and the dialog closes when the folder changes.
+- **Lightbox**: refuses a rename that would overwrite an existing file, and closes after a
+  successful run.
+- **Conversion**: quality is disabled for formats that have none, Overwrite/Skip are
+  disabled when writing to another folder.
+- **Image properties** is wider and resizable; EXIF dates are sanitised.
+- **HTML gallery** is written as flex cards with inline CSS instead of a 2001 table, from a
+  new dialog that sets the file-name caption, the image size and JPG / WebP / PNG.
+- **RAW thumbnails respect the camera rotation** - they were the only place it was ignored.
+- **Rename templates keep a history** of the last five, reachable from a dropdown.
+- **Caching gives the open folder priority**: a folder change abandons the previous
+  folder's queued work instead of competing with it.
+
+### Added
+- **Selection rectangle**: drag on empty space to select a block of images, CTRL-drag to
+  remove them from the selection.
+- **Hover preview in the details view**: a small thumbnail follows the cursor.
+
 ## 1.0.14 - 2026-12-03
 
 ### Fixed

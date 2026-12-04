@@ -76,6 +76,7 @@ struct App {
     preview_dims: (u32, u32),
     preview_failed: bool,
     loading: usize,
+    thumb_stop: Arc<std::sync::atomic::AtomicU64>,
     thumb_px: f32,
     cache: cache::Cache,
     hits: usize,
@@ -95,10 +96,19 @@ struct App {
     view_list: bool,
     list_anchor: Option<usize>,
     scroll_to_sel: bool,
+    band_start: Option<egui::Pos2>,
+    tile_rects: Vec<(usize, egui::Rect)>,
+    sheet_for: Option<PathBuf>,
+    fs_only_sel: bool,
     path_edit: String,
+    sel_anchor: Option<usize>,
     focus_path: bool,
     was_list: bool,
     conv_fmt: String,
+    gal_px: u32,
+    gal_fmt: String,
+    gal_show_name: bool,
+    gal_dialog: bool,
     conv_dir: String,
     conv_overwrite: u8,
     conv_remove: bool,
@@ -116,11 +126,15 @@ struct App {
     sheet_per: usize,
     sheet_name: String,
     sheet_dir: String,
+    sheet_show_name: bool,
+    sheet_show_dims: bool,
+    sheet_show_size: bool,
     show_about: bool,
     show_keys: bool,
     show_cache: bool,
     props_tab: u8,
     tf_ops: [bool; 5],
+    tf_path: Option<PathBuf>,
     view_zoom: f32,
     dark_ui: bool,
     show_hud: bool,
@@ -152,11 +166,13 @@ struct App {
     show_left: bool,
     show_right: bool,
     show_labels: bool,
+    empty_click_clears: bool,
     sel_set: std::collections::BTreeSet<usize>,
     show_system: bool,
     dir_sig: (usize, u64),
     last_poll: Instant,
     rename_tpl: String,
+    rename_history: Vec<String>,
     rename_start: u32,
     full_screen: bool,
     full_screen_applied: bool,
@@ -200,6 +216,7 @@ impl App {
             preview_dims: (1, 1),
             preview_failed: false,
             loading: 0,
+            thumb_stop: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             thumb_px: 150.0, // 33% larger: 4K screens need it (Detlef)
             cache: cache::Cache::new(!no_cache),
             hits: 0,
@@ -220,10 +237,19 @@ impl App {
             view_list: false,
             list_anchor: None,
             scroll_to_sel: false,
+            band_start: None,
+            tile_rects: Vec::new(),
+            sheet_for: None,
+            fs_only_sel: true,
             path_edit: String::new(),
+            sel_anchor: None,
             focus_path: false,
             was_list: false,
             conv_fmt: "png".to_string(),
+            gal_px: 220,
+            gal_fmt: "JPG".to_string(),
+            gal_show_name: true,
+            gal_dialog: false,
             conv_dir: String::new(),
             conv_overwrite: 0,
             conv_remove: false,
@@ -241,11 +267,15 @@ impl App {
             sheet_per: 0,
             sheet_name: "sheet_###.png".to_string(),
             sheet_dir: String::new(),
+            sheet_show_name: true,
+            sheet_show_dims: true,
+            sheet_show_size: true,
             show_about: false,
             show_keys: false,
             show_cache: false,
             props_tab: 0,
             tf_ops: [false; 5],
+            tf_path: None,
             view_zoom: 1.0,
             dark_ui: true,
             show_hud: false,
@@ -276,11 +306,13 @@ impl App {
             show_left: true,
             show_right: true,
             show_labels: false,
+            empty_click_clears: true,
             sel_set: std::collections::BTreeSet::new(),
             show_system: false,
             dir_sig: (0, 0),
             last_poll: Instant::now(),
             rename_tpl: "###".to_string(),
+            rename_history: Vec::new(),
             rename_start: 1,
             full_screen: false,
             full_screen_applied: false,
@@ -396,6 +428,9 @@ impl App {
         self.root = root.clone();
         self.thumbs.clear();
         self.exif_cache.clear();
+        // a new folder starts with nothing selected (Detlef)
+        self.sel_set.clear();
+        self.list_anchor = None;
         self.selected = None;
         self.hits = 0;
         self.misses = 0;
@@ -410,7 +445,9 @@ impl App {
                     if !skip_system { return true; }
                     let n = e.file_name().to_string_lossy().to_ascii_lowercase();
                     // system folders in a drive root look like an accident waiting to happen
-                    !(n == "$recycle.bin" || n == "system volume information" || n == "recycler")
+                    !(n == "$recycle.bin" || n == "system volume information" || n == "recycler"
+                      || n == "recovery" || n == "config.msi" || n == "msocache"
+                      || n == "documents and settings" || n == "perflogs")
                 })
                 .map(|e| e.path())
                 .collect())
@@ -466,9 +503,14 @@ impl App {
         let (tx, rx) = channel();
         self.rx = Some(rx);
         let cache = self.cache.clone();
+        // a new folder bumps the generation; workers from the old folder see the
+        // mismatch and stop, so the folder you are looking at gets the cores (Detlef)
+        let gen = self.thumb_stop.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let stop = self.thumb_stop.clone();
         std::thread::spawn(move || {
             // decode across cores via portable rayon (no GPU specifics) - ours
             jobs.into_par_iter().for_each(|job| {
+                if stop.load(std::sync::atomic::Ordering::Relaxed) != gen { return; }
                 let Job { idx, path } = job;
                 // cache hit: decode the stored PNG (still off the UI thread)
                 if let Some((ow, oh, png)) = cache.get(&path) {
@@ -484,7 +526,22 @@ impl App {
                     let _ = tx.send(msg);
                     return;
                 }
-                let msg = match legacy::load_thumb(&path) {
+                let msg = match legacy::load_thumb(&path).map(|img| {
+                    // a raw preview carries the camera rotation in its EXIF; without this
+                    // the thumbnails were sideways while full screen was correct (Detlef)
+                    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                    if legacy::raw::EXTS.contains(&ext.as_str()) {
+                        use std::io::Read;
+                        if let Ok(mut f) = std::fs::File::open(&path) {
+                            let mut head = vec![0u8; 2 * 1024 * 1024];
+                            let n = f.read(&mut head).unwrap_or(0);
+                            head.truncate(n);
+                            let o = legacy::exif::orientation(&head);
+                            if o > 1 { return legacy::exif::apply_orientation(img, o); }
+                        }
+                    }
+                    img
+                }) {
                     Ok(img) => {
                         let dims = (img.width(), img.height());
                         let th = img.thumbnail(THUMB_MAX, THUMB_MAX).to_rgba8();
@@ -514,12 +571,14 @@ impl App {
     }
 
     fn drain(&mut self, ctx: &egui::Context) {
+        let current = self.thumb_stop.load(std::sync::atomic::Ordering::Relaxed);
         let mut done: Vec<(usize, Arc<egui::ColorImage>, (u32, u32), bool)> = Vec::new();
         if let Some(rx) = &self.rx {
             while let Ok(msg) = rx.try_recv() {
                 done.push(msg);
             }
         }
+        let _ = current;
         let n = done.len();
         for (i, ci, dims, hit) in done {
             if hit { self.hits += 1; }
@@ -713,6 +772,17 @@ impl App {
         if self.thumbs.is_empty() {
             return;
         }
+        if self.fs_only_sel && !self.sel_set.is_empty() {
+            let sel: Vec<usize> = self.sel_set.iter().copied().collect();
+            let pos = sel.iter().position(|i| Some(*i) == self.selected).unwrap_or(0) as i32;
+            let next = (pos + delta).rem_euclid(sel.len() as i32) as usize;
+            self.sel_set.clear();
+            self.sel_set.insert(sel[next]);
+            self.selected = Some(sel[next]);
+            self.preview_for = None;
+            self.scroll_to_sel = true;
+            return;
+        }
         let cur = self.selected.unwrap_or(0) as i32;
         let next = (cur + delta).rem_euclid(self.thumbs.len() as i32);
         // a plain move is a single selection: leaving sel_set populated made the
@@ -872,6 +942,7 @@ impl App {
         m.insert("show_right".to_string(), (self.show_right as u8).to_string());
         m.insert("show_labels".to_string(), (self.show_labels as u8).to_string());
         m.insert("show_system".to_string(), (self.show_system as u8).to_string());
+        m.insert("empty_click_clears".to_string(), (self.empty_click_clears as u8).to_string());
         m.insert("fit".to_string(), (self.fit as u8).to_string());
         m.insert("slide_secs".to_string(), format!("{:.1}", self.slide_secs));
         m.insert("sheet_cell".to_string(), self.sheet_cell.to_string());
@@ -879,11 +950,18 @@ impl App {
         m.insert("sheet_per".to_string(), self.sheet_per.to_string());
         m.insert("sheet_name".to_string(), self.sheet_name.clone());
         m.insert("sheet_dir".to_string(), self.sheet_dir.clone());
+        m.insert("sheet_show_name".to_string(), (self.sheet_show_name as u8).to_string());
+        m.insert("sheet_show_dims".to_string(), (self.sheet_show_dims as u8).to_string());
+        m.insert("sheet_show_size".to_string(), (self.sheet_show_size as u8).to_string());
         m.insert("rename_tpl".to_string(), self.rename_tpl.clone());
+        m.insert("rename_history".to_string(), self.rename_history.join("\u{1}"));
         m.insert("rename_start".to_string(), self.rename_start.to_string());
         m.insert("lb_template".to_string(), self.lb_template.clone());
         m.insert("view_list".to_string(), (self.view_list as u8).to_string());
         m.insert("conv_fmt".to_string(), self.conv_fmt.clone());
+        m.insert("gal_px".to_string(), self.gal_px.to_string());
+        m.insert("gal_fmt".to_string(), self.gal_fmt.clone());
+        m.insert("gal_show_name".to_string(), (self.gal_show_name as u8).to_string());
         m.insert("conv_dir".to_string(), self.conv_dir.clone());
         m.insert("conv_overwrite".to_string(), self.conv_overwrite.to_string());
         m.insert("conv_remove".to_string(), (self.conv_remove as u8).to_string());
@@ -907,6 +985,7 @@ impl App {
         if let Some(v) = num("show_right") { self.show_right = v == 1; }
         if let Some(v) = num("show_labels") { self.show_labels = v == 1; }
         if let Some(v) = num("show_system") { self.show_system = v == 1; }
+        if let Some(v) = num("empty_click_clears") { self.empty_click_clears = v == 1; }
         if let Some(v) = num("fit") { self.fit = v == 1; }
         if let Some(v) = m.get("slide_secs").and_then(|v| v.parse::<f32>().ok()) { self.slide_secs = v; }
         if let Some(v) = num("sheet_cell") { self.sheet_cell = v; }
@@ -914,11 +993,20 @@ impl App {
         if let Some(v) = num("sheet_per") { self.sheet_per = v as usize; }
         if let Some(v) = m.get("sheet_name") { self.sheet_name = v.clone(); }
         if let Some(v) = m.get("sheet_dir") { self.sheet_dir = v.clone(); }
+        if let Some(v) = num("sheet_show_name") { self.sheet_show_name = v == 1; }
+        if let Some(v) = num("sheet_show_dims") { self.sheet_show_dims = v == 1; }
+        if let Some(v) = num("sheet_show_size") { self.sheet_show_size = v == 1; }
         if let Some(v) = m.get("rename_tpl") { self.rename_tpl = v.clone(); }
+        if let Some(v) = m.get("rename_history") {
+            self.rename_history = v.split('\u{1}').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect();
+        }
         if let Some(v) = num("rename_start") { self.rename_start = v; }
         if let Some(v) = m.get("lb_template") { self.lb_template = v.clone(); }
         if let Some(v) = num("view_list") { self.view_list = v == 1; }
         if let Some(v) = m.get("conv_fmt") { self.conv_fmt = v.clone(); }
+        if let Some(v) = num("gal_px") { self.gal_px = v.clamp(80, 800); }
+        if let Some(v) = m.get("gal_fmt") { self.gal_fmt = v.clone(); }
+        if let Some(v) = num("gal_show_name") { self.gal_show_name = v == 1; }
         if let Some(v) = m.get("conv_dir") { self.conv_dir = v.clone(); }
         if let Some(v) = num("conv_overwrite") { self.conv_overwrite = v as u8; }
         if let Some(v) = num("conv_remove") { self.conv_remove = v == 1; }
@@ -988,6 +1076,7 @@ impl App {
         let want_exif = cols[6] || cols[7] || cols[8] || cols[9] || cols[10] || cols[11];
 
         // one pass to fetch what the rows need (only when those columns are visible)
+        let tex_by_row: Vec<Option<egui::TextureHandle>> = self.thumbs.iter().map(|t| t.tex.clone()).collect();
         let mut rows: Vec<(usize, String, u64, u64, String, (u32, u32), String, legacy::exif::Summary)> =
             self.thumbs.iter().enumerate().map(|(i, t)| {
                 let name = t.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -1044,8 +1133,10 @@ impl App {
                     for d in &self.dirs {
                         let name = d.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                         let resp = ui.horizontal(|ui| {
-                            Self::draw_icon(ui, 0);
-                            ui.selectable_label(false, name.clone())
+                            let ir = Self::draw_icon_resp(ui, 0);
+                            let w = (ui.available_width() - 8.0).max(60.0);
+                            let r = ui.add_sized([w, 18.0], egui::SelectableLabel::new(false, name.clone()));
+                            if ir.clicked() { r.clone() } else { r }
                         }).inner;
                         if resp.clicked() { goto = Some(d.clone()); }
                         if resp.double_clicked() { goto = Some(d.clone()); }
@@ -1055,6 +1146,21 @@ impl App {
                     for (i, name, bytes, modified, ext, dims, desc, ex) in &rows {
                         let sel = is_sel_now(*i, &self.sel_set, self.selected);
                         let resp = ui.selectable_label(sel, name.clone());
+                        if resp.hovered() {
+                            if let Some(tex) = tex_by_row.get(*i).cloned().flatten() {
+                                if let Some(pos) = ui.ctx().pointer_hover_pos() {
+                                    egui::Area::new(egui::Id::new("hover_preview"))
+                                        .order(egui::Order::Tooltip)
+                                        .fixed_pos(pos + egui::vec2(18.0, 18.0))
+                                        .show(ui.ctx(), |ui| {
+                                            egui::Frame::popup(&ui.ctx().style()).show(ui, |ui| {
+                                                ui.add(egui::Image::new((tex.id(), tex.size_vec2()))
+                                                    .max_size(egui::vec2(200.0, 160.0)));
+                                            });
+                                        });
+                                }
+                            }
+                        }
                         if sel && self.scroll_to_sel {
                             // keep the current image in sight when switching views
                             ui.scroll_to_rect(resp.rect, Some(egui::Align::Center));
@@ -1139,6 +1245,22 @@ impl App {
 
     /// A small drawn icon: a folder or a drive. Text glyphs are unreliable across
     /// fonts, so these are painted shapes.
+    fn draw_icon_resp(ui: &mut egui::Ui, kind: u8) -> egui::Response {
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::click());
+        let c = if kind == 0 { egui::Color32::from_rgb(214, 178, 92) } else { egui::Color32::from_rgb(150, 170, 200) };
+        let p = ui.painter();
+        if kind == 0 {
+            let body = egui::Rect::from_min_max(rect.min + egui::vec2(1.0, 5.0), rect.max - egui::vec2(1.0, 1.0));
+            p.rect_filled(body, 2.0, c);
+            let tab = egui::Rect::from_min_size(rect.min + egui::vec2(2.0, 3.0), egui::vec2(6.0, 3.0));
+            p.rect_filled(tab, 1.0, c);
+        } else {
+            let body = egui::Rect::from_min_max(rect.min + egui::vec2(1.0, 4.0), rect.max - egui::vec2(1.0, 2.0));
+            p.rect_filled(body, 2.0, c);
+        }
+        resp
+    }
+
     fn draw_icon(ui: &mut egui::Ui, kind: u8) {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
         let c = if kind == 0 { egui::Color32::from_rgb(214, 178, 92) } else { egui::Color32::from_rgb(150, 170, 200) };
@@ -1172,6 +1294,7 @@ impl App {
             std::path::PathBuf::from(self.sheet_dir.trim())
         };
         let pattern = self.sheet_name.clone();
+        let (show_name, show_dims, show_size) = (self.sheet_show_name, self.sheet_show_dims, self.sheet_show_size);
         self.bg_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
         let cancel_sheet = self.bg_cancel.clone();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1186,7 +1309,25 @@ impl App {
                     Some((img.to_rgb8().clone(), img.width(), img.height()))
                 }).collect();
                 if cells.is_empty() { continue; }
-                let out = sheet::render(&cells, cols, cell);
+                // labels: the original's Labels tab, now selectable per line
+                let labels: Vec<String> = if cells.len() == chunk.len() {
+                    chunk.iter().zip(cells.iter()).map(|(p, c)| {
+                        let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                        let mut parts: Vec<String> = Vec::new();
+                        if show_name { parts.push(name); }
+                        if show_dims { parts.push(format!("{}x{}", c.1, c.2)); }
+                        if show_size {
+                            let kb = std::fs::metadata(p).map(|m| m.len() / 1024).unwrap_or(0).max(1);
+                            parts.push(format!("{} KB", kb));
+                        }
+                        parts.join("   ")
+                    }).collect()
+                } else {
+                    Vec::new()
+                };
+                let opts = sheet::TextOptions { labels: !labels.is_empty(), ..Default::default() };
+                let out = if labels.is_empty() { sheet::render(&cells, cols, cell) }
+                          else { sheet::render_named(&cells, &labels, cols, cell, &opts) };
                 // a run of # becomes the sheet number: sheet_###.png -> sheet_001.png
                 let name = lightbox::apply_template("", &pattern, n, 1);
                 let dst = dir.join(&name);
@@ -1213,6 +1354,7 @@ impl App {
         self.bg_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
         let cancel_gal = self.bg_cancel.clone();
         let (tx, rx) = std::sync::mpsc::channel();
+        let (gal_px, gal_fmt, gal_show_name) = (self.gal_px, self.gal_fmt.clone(), self.gal_show_name);
         self.bg_label = format!("building HTML gallery from {} images...", files.len());
         std::thread::spawn(move || {
             let thumbs = page_dir.join("thumbs");
@@ -1221,16 +1363,33 @@ impl App {
                 let _ = tx.send(("HTML gallery: cannot create the thumbs folder".to_string(), None));
                 return;
             }
-            let mut entries: Vec<(String, String)> = Vec::new();
+            let mut entries: Vec<(String, String, String)> = Vec::new();
             for p in &files {
                 if cancel_gal.load(std::sync::atomic::Ordering::Relaxed) { break; }
                 let img = match legacy::load_any(p) { Ok(i) => i, Err(_) => continue };
-                let (fw, fh) = sheet::fit_size(img.width(), img.height(), sheet::DEFAULT_CELL);
+                let (fw, fh) = sheet::fit_size(img.width(), img.height(), gal_px);
                 let fit = image::imageops::resize(&img.to_rgb8(), fw, fh, image::imageops::FilterType::Nearest);
                 let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
                 let stem = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
-                if fit.save(thumbs.join(format!("{}.png", stem))).is_err() { continue; }
-                entries.push((name, format!("thumbs/{}.png", stem)));
+                // the thumbnail format follows the dialog
+                let ext = gal_fmt.to_ascii_lowercase();
+                let out_path = thumbs.join(format!("{}.{}", stem, ext));
+                let written = if ext == "webp" {
+                    let rgba = image::DynamicImage::ImageRgb8(fit.clone()).to_rgba8();
+                    match std::fs::File::create(&out_path) {
+                        Ok(mut f) => image::DynamicImage::ImageRgb8(fit.clone()).write_to(&mut f, image::ImageFormat::WebP).is_ok(),
+                        Err(_) => false,
+                    }
+                } else if ext == "png" {
+                    image::DynamicImage::ImageRgb8(fit.clone()).save(&out_path).is_ok()
+                } else {
+                    let mut f = match std::fs::File::create(&out_path) { Ok(f) => f, Err(_) => continue };
+                    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut f, 88);
+                    enc.encode_image(&fit).is_ok()
+                };
+                if !written { continue; }
+                let caption = if gal_show_name { name.clone() } else { String::new() };
+                entries.push((name, format!("thumbs/{}.{}", stem, ext), caption));
             }
             // subfolders are listed too, so the page is not a dead end
             let folders: Vec<String> = std::fs::read_dir(&page_dir).map(|rd| rd.filter_map(|e| e.ok())
@@ -1241,7 +1400,8 @@ impl App {
                     l != "thumbs" && l != "$recycle.bin" && l != "system volume information"
                 })
                 .collect()).unwrap_or_default();
-            let html = gallery::render_with_folders(&entries, &folders, sheet::DEFAULT_COLUMNS as usize, "", "");
+            let opts = gallery::Options { show_names: gal_show_name, thumb_px: gal_px, fmt: gal_fmt.clone() };
+            let html = gallery::render_modern(&entries, &folders, "", "", &opts);
             let msg = match std::fs::write(&dst, html) {
                 Ok(()) => format!("HTML gallery done: {} images -> {}", entries.len(), dst.display()),
                 Err(e) => format!("HTML gallery failed: {e}"),
@@ -1400,9 +1560,12 @@ impl App {
                 if self.selected.is_some() { self.view_mode = true; }
             }
             Act::SlideShow => {
+                // the button relabelled itself but nothing was shown (Detlef)
                 self.slideshow = true;
                 self.last_advance = Instant::now();
                 self.view_mode = true;
+                self.full_screen = true;
+                if self.selected.is_none() && !self.thumbs.is_empty() { self.selected = Some(0); }
             }
             Act::SlideShowRecursive => {
                 // the original walks subfolders; we say so instead of pretending
@@ -1411,18 +1574,37 @@ impl App {
                 self.status = "slide show (recursive flattening not implemented yet)".into();
             }
             Act::Cut | Act::Copy => {
-                self.clipboard = self.sel_path().into_iter().collect();
-                self.status = format!("{} file(s) on the internal clipboard", self.clipboard.len());
+                self.clipboard = self.sel_paths();
+                if self.clipboard.is_empty() {
+                    self.status = "nothing selected to copy".into();
+                } else {
+                    let ok = clipboard::set_files(&self.clipboard);
+                    self.status = if ok {
+                        format!("{} file(s) on the clipboard", self.clipboard.len())
+                    } else {
+                        "could not write the clipboard".to_string()
+                    };
+                }
             }
             Act::Paste => {
-                let mut done = 0;
-                for src in self.clipboard.clone() {
-                    if let Some(name) = src.file_name() {
-                        let dst = self.root.join(name);
-                        if std::fs::copy(&src, &dst).is_ok() { done += 1; }
+                let mut sources = clipboard::get_files();
+                if sources.is_empty() { sources = self.clipboard.clone(); }
+                let (mut done, mut failed) = (0usize, 0usize);
+                for src in sources {
+                    let Some(name) = src.file_name() else { failed += 1; continue };
+                    let mut dst = self.root.join(name);
+                    let mut n = 2;
+                    while dst.exists() {
+                        let stem = std::path::Path::new(name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                        let ext = std::path::Path::new(name).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+                        dst = self.root.join(format!("{} ({}){}", stem, n, ext));
+                        n += 1;
+                        if n > 999 { break; }
                     }
+                    if std::fs::copy(&src, &dst).is_ok() { done += 1 } else { failed += 1 }
                 }
-                self.status = format!("pasted {} file(s)", done);
+                self.status = format!("pasted {} file(s){}", done,
+                    if failed > 0 { format!(", {failed} failed") } else { String::new() });
                 let root = self.root.clone();
                 self.scan(root);
             }
@@ -1455,6 +1637,7 @@ impl App {
             }
             Act::Transform => {
                 self.tf_ops = [false; 5];
+                self.tf_path = self.sel_path();
                 if self.sel_path().is_some() { self.dlg = Some(Dlg::Transform); }
             }
             Act::OpenFolder => {
@@ -1727,6 +1910,7 @@ impl App {
                         ui.label("Thumbnail size");
                         ui.add(egui::Slider::new(&mut self.thumb_px, 64.0..=384.0).text("px"));
                         ui.checkbox(&mut self.auto_refresh, "Auto-refresh folder listing");
+                        ui.checkbox(&mut self.empty_click_clears, "Clicking empty space clears the selection");
                     }
                     2 => {
                         ui.checkbox(&mut self.fit, "Shrink to fit window when opening an image");
@@ -1784,7 +1968,8 @@ impl App {
         let mut close_btn = false;
         let mut want_convert = false;
         let mut erase = false;
-        egui::Window::new("Image properties").collapsible(false).resizable(false)
+        egui::Window::new("Image properties").collapsible(false).resizable(true)
+            .default_width(520.0)
             .default_pos([240.0, 140.0]).open(&mut win_open).show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.props_tab, 0, "Info");
@@ -1873,7 +2058,9 @@ impl App {
 
     /// Transform dialog, after the original: a mini preview and the five toggles.
     fn show_transform_dialog(&mut self, ctx: &egui::Context) {
-        let Some(path) = self.sel_path() else { self.dlg = None; return };
+        if self.tf_path.is_none() { self.tf_path = self.sel_path(); }
+        let Some(path) = self.tf_path.clone() else { self.dlg = None; return };
+        if !path.exists() { self.tf_path = None; self.dlg = None; return; }
         let n = { let s = self.sel_paths(); if s.is_empty() { 1 } else { s.len() } };
         let thumb = self.thumbs.get(self.selected.unwrap_or(0)).and_then(|t| t.tex.clone());
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -1935,7 +2122,11 @@ impl App {
                     for (i, label) in ["Turn left", "180", "Turn right", "Mirror H", "Mirror V"].iter().enumerate() {
                         let btn = egui::Button::new(*label).selected(self.tf_ops[i]);
                         if ui.add(btn).clicked() {
-                            self.tf_ops[i] = !self.tf_ops[i];
+                            let now = !self.tf_ops[i];
+                            self.tf_ops[i] = now;
+                            // turning both ways at once is meaningless: the last click wins
+                            if now && i == 0 { self.tf_ops[2] = false; }
+                            if now && i == 2 { self.tf_ops[0] = false; }
                         }
                     }
                 });
@@ -1955,17 +2146,19 @@ impl App {
             self.apply_transforms(&ops);
             return;
         }
-        if cancel || !win_open { self.dlg = None; self.tf_ops = [false; 5]; }
+        if cancel || !win_open { self.dlg = None; self.tf_ops = [false; 5]; self.tf_path = None; }
     }
 
     fn show_convert_dialog(&mut self, ctx: &egui::Context) {
         let mut open = true;
         let mut ok = false;
         let mut cancel = false;
-        let n = { let s = self.sel_paths(); if s.len() > 1 { s.len() } else { self.action_files().len() } };
+        let sel = self.sel_paths();
+        let n = if sel.is_empty() { self.action_files().len() } else { sel.len() };
+        let scope = if sel.is_empty() { "in this folder" } else { "selected" };
         egui::Window::new("Format conversion").collapsible(false).resizable(false)
             .default_pos([240.0, 150.0]).open(&mut open).show(ctx, |ui| {
-                ui.label(format!("{} image(s) will be converted.", n));
+                ui.label(format!("{} image(s) {}.", n, scope));
                 egui::Grid::new("conv").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
                     ui.label("Destination format");
                     ui.horizontal(|ui| {
@@ -1978,13 +2171,20 @@ impl App {
                     ui.text_edit_singleline(&mut self.conv_dir);
                     ui.end_row();
                     ui.label("If the file exists");
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut self.conv_overwrite, 1, "Overwrite");
-                        ui.selectable_value(&mut self.conv_overwrite, 2, "Skip");
+                    let same_dir = self.conv_dir.trim().is_empty()
+                        || std::path::Path::new(self.conv_dir.trim()) == self.root.as_path();
+                    ui.add_enabled_ui(same_dir, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.conv_overwrite, 1, "Overwrite");
+                            ui.selectable_value(&mut self.conv_overwrite, 2, "Skip");
+                        });
                     });
                     ui.end_row();
                     ui.label("Quality");
-                    ui.add(egui::Slider::new(&mut self.conv_quality, 1..=100).suffix(" %"));
+                    let has_quality = self.conv_fmt == "jpg" || self.conv_fmt == "webp";
+                    ui.add_enabled(has_quality,
+                        egui::Slider::new(&mut self.conv_quality, 1..=100).suffix(" %"))
+                        .on_disabled_hover_text("this format has no quality setting");
                     ui.end_row();
                     ui.label("");
                     ui.checkbox(&mut self.conv_remove, "Remove the original after a successful conversion");
@@ -2127,20 +2327,65 @@ impl App {
         if !open { self.show_about = false; }
     }
 
+    /// HTML gallery options before anything is written.
+    fn show_gallery_dialog(&mut self, ctx: &egui::Context) {
+        if !self.gal_dialog { return; }
+        let mut win_open = true;
+        let mut build = false;
+        let mut cancel = false;
+        let n = { let s = self.sel_paths(); if s.is_empty() { self.action_files().len() } else { s.len() } };
+        egui::Window::new("HTML gallery").collapsible(false).resizable(false)
+            .default_pos([260.0, 170.0]).open(&mut win_open).show(ctx, |ui| {
+                ui.label(format!("{} image(s)", n));
+                ui.checkbox(&mut self.gal_show_name, "file name under each image");
+                ui.horizontal(|ui| {
+                    ui.label("Image size");
+                    ui.add(egui::Slider::new(&mut self.gal_px, 80..=800).suffix(" px"));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Image format");
+                    for f in ["JPG", "WebP", "PNG"] {
+                        ui.selectable_value(&mut self.gal_fmt, f.to_string(), f);
+                    }
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Build").clicked() { build = true; }
+                    if ui.button("Cancel").clicked() { cancel = true; }
+                });
+            });
+        if build { self.gal_dialog = false; self.do_gallery(); }
+        if cancel || !win_open { self.gal_dialog = false; }
+    }
+
     fn show_sheet_dialog(&mut self, ctx: &egui::Context) {
+        if self.sheet_for.as_ref() != Some(&self.root) {
+            // the folder changed under the dialog: close instead of building the wrong sheet
+            if self.sheet_for.is_some() { self.dlg = None; return; }
+            self.sheet_for = Some(self.root.clone());
+        }
         let mut open = true;
         let mut ok = false;
         let mut cancel = false;
-        let total = self.action_files().len();
+        let sel = self.sel_paths();
+        let total = if sel.is_empty() { self.action_files().len() } else { sel.len() };
+        let scope = if sel.is_empty() { "images in this folder" } else { "selected images" };
         egui::Window::new("Contact sheet").collapsible(false).resizable(false)
             .default_pos([220.0, 140.0]).open(&mut open).show(ctx, |ui| {
-                ui.label(format!("{} images in this folder.", total));
+                ui.label(format!("{} {}.", total, scope));
                 egui::Grid::new("sheet_opts").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                     ui.label("Thumbnail size");
                     ui.add(egui::DragValue::new(&mut self.sheet_cell).speed(4.0).range(48..=1024).suffix(" px"));
                     ui.end_row();
                     ui.label("Columns");
                     ui.add(egui::DragValue::new(&mut self.sheet_cols).speed(0.2).range(1..=20));
+                    ui.end_row();
+                    ui.label("Labels");
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.sheet_show_name, "file name");
+                        ui.checkbox(&mut self.sheet_show_dims, "pixels");
+                        ui.checkbox(&mut self.sheet_show_size, "file size");
+                    });
                     ui.end_row();
                     ui.label("Images per sheet");
                     ui.add(egui::DragValue::new(&mut self.sheet_per).speed(1.0).range(0..=5000));
@@ -2188,6 +2433,16 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label("Template:");
                     ui.text_edit_singleline(&mut tpl);
+                    // the last five templates, the way the original remembered them
+                    if !self.rename_history.is_empty() {
+                        let mut pick: Option<String> = None;
+                        ui.menu_button("history", |ui| {
+                            for t in self.rename_history.clone() {
+                                if ui.button(&t).clicked() { pick = Some(t); ui.close_menu(); }
+                            }
+                        });
+                        if let Some(t) = pick { tpl = t; }
+                    }
                 });
                 ui.horizontal(|ui| {
                     ui.label("Start at:");
@@ -2216,6 +2471,11 @@ impl App {
 
         self.rename_tpl = tpl;
         self.rename_start = start;
+        if ok && !self.rename_tpl.is_empty() {
+            self.rename_history.retain(|t| t != &self.rename_tpl);
+            self.rename_history.insert(0, self.rename_tpl.clone());
+            self.rename_history.truncate(5);
+        }
 
         if ok {
             let plan = lightbox::plan(&names, &self.rename_tpl, self.rename_start as i64);
@@ -2288,9 +2548,7 @@ impl App {
                 ui.separator();
                 if ui.button("Refresh").clicked() { act = Some(Act::Refresh); ui.close_menu(); }
             });
-            ui.menu_button("Go", |ui| {
-                if ui.button("Up").clicked() { act = Some(Act::Refresh); ui.close_menu(); }
-            });
+
             ui.menu_button("Tools", |ui| {
                 if ui.button("Options...").clicked() { act = Some(Act::Options); ui.close_menu(); }
                 ui.separator();
@@ -2333,6 +2591,9 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // true while a text field owns the keyboard: shortcuts must not fire then, or
+        // typing a rename template also shuffled the images behind the dialog (Detlef)
+        let typing = ctx.memory(|m| m.focused().is_some());
         // dark/light/auto - egui's own built-in themes; auto follows the system theme (toggle ours)
         if self.was_list != self.view_list {
             // switching views keeps the selection in sight (Detlef)
@@ -2396,11 +2657,18 @@ impl eframe::App for App {
         }
         // make the toolbar read as controls: a visible face on every widget button
         let face = if self.dark_ui { egui::Color32::from_gray(68) } else { egui::Color32::from_gray(224) };
+        let field_bg = if self.dark_ui { egui::Color32::from_gray(30) } else { egui::Color32::WHITE };
+        let field_stroke = if self.dark_ui { egui::Color32::from_gray(110) } else { egui::Color32::from_gray(150) };
         let hover = if self.dark_ui { egui::Color32::from_gray(84) } else { egui::Color32::from_gray(238) };
         let visuals = ctx.style().visuals.clone();
         if visuals.widgets.inactive.weak_bg_fill != face {
             let mut v = visuals;
             v.widgets.inactive.weak_bg_fill = face;
+            // a white box on a white dialog was invisible (Detlef)
+            v.extreme_bg_color = field_bg;
+            v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, field_stroke);
+            v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, field_stroke);
+            v.widgets.active.bg_stroke = egui::Stroke::new(1.0, field_stroke);
             v.widgets.hovered.weak_bg_fill = hover;
             v.widgets.active.weak_bg_fill = hover;
             ctx.set_visuals(v);
@@ -2594,7 +2862,16 @@ impl eframe::App for App {
                 let empties: Vec<&String> = plan_rows.iter().filter(|r| r.1.is_empty()).map(|r| &r.0).collect();
                 let mut sorted: Vec<(String, String)> = plan_rows.clone(); sorted.sort_by(|a, b| a.1.cmp(&b.1));
                 let dups: Vec<&[(String, String)]> = sorted.windows(2).filter(|w| w[0].1 == w[1].1).collect();
-                if !empties.is_empty() || !dups.is_empty() {
+                // renaming onto a file that exists (and is not part of the plan) deletes it
+                let clobber: Vec<String> = plan_rows.iter().filter(|(from, to)| {
+                    from != to
+                        && self.root.join(to).exists()
+                        && !plan_rows.iter().any(|(f, _)| f == to)
+                }).map(|(_, to)| to.clone()).collect();
+                if !clobber.is_empty() {
+                    self.status = format!("lightbox refused: {} name(s) already exist, e.g. {} - nothing was renamed",
+                        clobber.len(), clobber[0]);
+                } else if !empties.is_empty() || !dups.is_empty() {
                     // refusals mirror the plugin's own strings (empty names / duplicate filenames)
                     self.status = format!("lightbox refused: {} empty, {} duplicate(s)", empties.len(), dups.len());
                 } else {
@@ -2620,25 +2897,35 @@ impl eframe::App for App {
             self.last_advance = Instant::now();
         }
 
-        if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::ArrowDown)) {
+        if !typing && (ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) || ctx.input(|i| i.key_pressed(egui::Key::ArrowDown))) {
             let shift = ctx.input(|i| i.modifiers.shift);
-            let from = self.selected;
+            let from = self.sel_anchor.or(self.selected);
             self.step(1);
             if shift {
                 if let (Some(a), Some(b)) = (from, self.selected) {
+                    // keep the anchor fixed and rebuild the range, so holding SHIFT
+                    // grows the selection instead of dragging two images (Detlef)
+                    self.sel_set.clear();
                     for k in a.min(b)..=a.max(b) { self.sel_set.insert(k); }
+                    self.sel_anchor = Some(a);
                 }
+            } else {
+                self.sel_anchor = self.selected;
             }
             self.last_advance = Instant::now();
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::ArrowUp)) {
+        if !typing && (ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) || ctx.input(|i| i.key_pressed(egui::Key::ArrowUp))) {
             let shift = ctx.input(|i| i.modifiers.shift);
-            let from = self.selected;
+            let from = self.sel_anchor.or(self.selected);
             self.step(-1);
             if shift {
                 if let (Some(a), Some(b)) = (from, self.selected) {
+                    self.sel_set.clear();
                     for k in a.min(b)..=a.max(b) { self.sel_set.insert(k); }
+                    self.sel_anchor = Some(a);
                 }
+            } else {
+                self.sel_anchor = self.selected;
             }
             self.last_advance = Instant::now();
         }
@@ -2657,7 +2944,10 @@ impl eframe::App for App {
                 self.full_screen = false;
             }
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+        // a text field owns RETURN while it is focused, otherwise editing the folder
+        // path opened the current image instead of navigating (Detlef)
+        let typing = ctx.memory(|m| m.focused().is_some());
+        if ctx.input(|i| i.key_pressed(egui::Key::Enter)) && !typing {
             if self.full_screen {
                 // RETURN leaves full screen and returns to the grid (Detlef)
                 self.full_screen = false;
@@ -2666,6 +2956,11 @@ impl eframe::App for App {
                 self.view_mode = true;
                 self.full_screen = true;
             }
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::F5)) {
+            let root = self.root.clone();
+            self.scan(root);
+            self.status = "refreshed".into();
         }
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::J)) {
             // ACDSee's transform chord
@@ -2683,6 +2978,13 @@ impl eframe::App for App {
                 } else {
                     "could not write the clipboard".to_string()
                 };
+            }
+        }
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::X)) {
+            let files = self.sel_paths();
+            if !files.is_empty() {
+                clipboard::set_files(&files);
+                self.status = format!("{} file(s) cut - paste to move", files.len());
             }
         }
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::V)) {
@@ -2709,11 +3011,14 @@ impl eframe::App for App {
             }
         }
         // ---- 4: PAGE UP / PAGE DOWN walk the folder, the ACDSee legacy keys ----
-        if ctx.input(|i| i.key_pressed(egui::Key::PageDown)) {
+        let typing_now = ctx.memory(|m| m.focused().is_some());
+        if typing_now {
+            // typing in a rename template must not shuffle the images behind the dialog
+        } else if ctx.input(|i| i.key_pressed(egui::Key::PageDown)) {
             self.step(1);
             self.last_advance = Instant::now();
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::PageUp)) {
+        if !typing_now && ctx.input(|i| i.key_pressed(egui::Key::PageUp)) {
             self.step(-1);
             self.last_advance = Instant::now();
         }
@@ -2951,7 +3256,8 @@ impl eframe::App for App {
                     self.do_sheet();
                 }
                 if ui.button("HTML gallery").on_hover_text("build ImageMap.htm plus a thumbs folder").clicked() {
-                    self.do_gallery();
+                    // options first: size, format and whether names are printed
+                    self.gal_dialog = true;
                 }
                 if ui.button("lightbox").clicked() {
                     self.lb_order.clear();
@@ -2995,7 +3301,9 @@ impl eframe::App for App {
             ui.label(egui::RichText::new("FOLDERS").small().weak());
             let mut goto: Option<PathBuf> = None;
             egui::ScrollArea::vertical()
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                .auto_shrink([false, false])
+                // only when it is needed, and at the pane edge (Detlef)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                 .show(ui, |ui| {
                 // clone the list so the inline rename can mutate self while iterating
                 for d in self.dirs.clone() {
@@ -3026,8 +3334,10 @@ impl eframe::App for App {
                         }
                     }
                     let resp = ui.horizontal(|ui| {
-                        Self::draw_icon(ui, 0);
-                        ui.selectable_label(false, name.clone())
+                        let ir = Self::draw_icon_resp(ui, 0);
+                        let w = (ui.available_width() - 6.0).max(40.0);
+                        let r = ui.add_sized([w, 18.0], egui::SelectableLabel::new(false, name.clone()));
+                        if ir.clicked() { r.clone() } else { r }
                     }).inner;
                     if resp.clicked() {
                         goto = Some(d.clone());
@@ -3171,6 +3481,7 @@ impl eframe::App for App {
         self.show_dialogs(ctx);
         self.show_about_window(ctx);
         self.show_keys_window(ctx);
+        self.show_gallery_dialog(ctx);
         self.show_cache_window(ctx);
         self.show_progress_dialog(ctx);
 
@@ -3199,7 +3510,9 @@ impl eframe::App for App {
             if ui.rect_contains_pointer(ui.max_rect()) && ui.input(|i| i.modifiers.command) {
                 let dy = ui.input(|i| i.raw_scroll_delta.y);
                 if dy != 0.0 {
+                    let before = self.thumb_px;
                     self.thumb_px = (self.thumb_px * (1.0 + dy * 0.002)).clamp(48.0, 384.0);
+                    if (self.thumb_px - before).abs() > 0.5 { self.scroll_to_sel = true; }
                     ui.input_mut(|i| {
                         i.raw_scroll_delta = egui::Vec2::ZERO;
                         i.smooth_scroll_delta = egui::Vec2::ZERO;
@@ -3207,8 +3520,10 @@ impl eframe::App for App {
                 }
             }
             let cell = self.thumb_px;
+            let mut empty_act: Option<Act> = None;
             let cp = Self::caption_px(cell);
             let tile_h = if self.show_labels { cell + cp * 3.4 + 10.0 } else { cell };
+            self.tile_rects.clear();
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false]) // fill the panel, so the bar is at the edge
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
@@ -3250,6 +3565,46 @@ impl eframe::App for App {
                         slot += 1;
                     }
                     if let Some(d) = goto_dir.take() { self.scan(d); }
+                    // empty space below the tiles: a click clears, a drag draws a
+                    // selection rectangle, the right button offers actions
+                    let rest = ui.available_size_before_wrap();
+                    if rest.y > 8.0 {
+                        let (r, resp) = ui.allocate_exact_size(egui::vec2(rest.x.max(50.0), rest.y.max(8.0)), egui::Sense::click_and_drag());
+                        if resp.clicked() && self.empty_click_clears {
+                            self.sel_set.clear();
+                            self.selected = None;
+                        }
+                        if resp.drag_started() {
+                            self.band_start = ui.input(|i| i.pointer.interact_pos());
+                        }
+                        resp.context_menu(|ui| {
+                            if ui.button("New Folder").clicked() { empty_act = Some(Act::NewFolder); ui.close_menu(); }
+                            if ui.button("Select all files").clicked() { empty_act = Some(Act::SelectAll); ui.close_menu(); }
+                            if ui.button("Refresh").clicked() { empty_act = Some(Act::Refresh); ui.close_menu(); }
+                        });
+                        let _ = r;
+                    }
+                    // the rubber band is drawn after the tiles so it sits on top
+                    if let Some(start) = self.band_start {
+                        if let Some(cur) = ui.input(|i| i.pointer.interact_pos()) {
+                            let band = egui::Rect::from_two_pos(start, cur);
+                            ui.painter().rect_filled(band, 0.0, egui::Color32::from_white_alpha(26));
+                            ui.painter().rect_stroke(band, 0.0, egui::Stroke::new(1.0, egui::Color32::from_white_alpha(150)));
+                            if !ui.input(|i| i.pointer.primary_down()) {
+                                let subtract = ui.input(|i| i.modifiers.command);
+                                if !subtract { self.sel_set.clear(); }
+                                let mut first = None;
+                                for (i, r) in &self.tile_rects {
+                                    if r.intersects(band) {
+                                        if subtract { self.sel_set.remove(i); } else { self.sel_set.insert(*i); }
+                                        if first.is_none() { first = Some(*i); }
+                                    }
+                                }
+                                if !subtract { self.selected = first; }
+                                self.band_start = None;
+                            }
+                        }
+                    }
                     let dir_slots = self.dirs.len() + if self.root.parent().is_some() { 1 } else { 0 };
                     for (i, t) in self.thumbs.iter().enumerate() {
                         let slot_i = i + dir_slots;
@@ -3258,6 +3613,7 @@ impl eframe::App for App {
                         }
                         // uniform cells keep the rows aligned regardless of aspect ratio
                         let (rect, resp) = ui.allocate_exact_size(egui::vec2(cell, tile_h), egui::Sense::click());
+                        self.tile_rects.push((i, rect));
                         // tiles follow the theme: black blocks look heavy in the light
                         // theme, so light theme gets light grey tiles (see README wishlist)
                         let dark_tiles = self.dark_ui;
@@ -3394,6 +3750,7 @@ impl eframe::App for App {
                             ui.separator();
                             if ui.button("Cut").clicked() { ctx_act = Some(Act::Cut); ui.close_menu(); }
                             if ui.button("Copy").clicked() { ctx_act = Some(Act::Copy); ui.close_menu(); }
+                            if ui.button("Paste").clicked() { ctx_act = Some(Act::Paste); ui.close_menu(); }
                             ui.separator();
                             if ui.button("Copy To...").clicked() { ctx_act = Some(Act::CopyTo); ui.close_menu(); }
                             if ui.button("Move To...").clicked() { ctx_act = Some(Act::MoveTo); ui.close_menu(); }

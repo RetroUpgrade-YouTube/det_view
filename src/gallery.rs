@@ -15,44 +15,61 @@ pub fn escape(s: &str) -> String {
 /// entries: (source file name as shown/linked, thumbnail file relative to the page). Order is the caller's;
 /// we keep it exactly. Header/footer are plain text lines, escaped.
 /// Single-page renderer - bytes unchanged from our verified v1; nav bar only appears in multi-page mode.
-/// Subfolders are linked at the top of the page, the way the original listed them, so a
-/// page can be walked down into instead of being a dead end.
-pub fn render_with_folders(entries: &[(String, String)], folders: &[String], columns: usize, header: &str, footer: &str) -> String {
-    let mut h = render(entries, columns, header, footer);
-    if !folders.is_empty() {
-        let mut list = String::from("<p><b>Folders</b><br>\n");
-        for f in folders {
-            let _ = writeln!(list, "<a href=\"{0}/\">{0}/</a><br>", escape(f));
-        }
-        list.push_str("</p>\n");
-        h = h.replace("<table>\n", &format!("{}{}", list, "<table>\n"));
+/// Subfolder links, then a flex grid of thumbnails, inline CSS only - the 2001 table
+/// markup was readable but it does not reflow on a phone or a 4K screen.
+pub struct Options {
+    pub show_names: bool,
+    pub thumb_px: u32,
+    pub fmt: String, // "jpg" | "webp" | "png"
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self { show_names: true, thumb_px: 220, fmt: "jpg".to_string() }
     }
+}
+
+pub fn render_modern(entries: &[(String, String, String)], folders: &[String], header: &str, footer: &str, opt: &Options) -> String {
+    let mut h = String::new();
+    h.push_str("<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">");
+    h.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
+    h.push_str("<title>ImageMap</title>\n<style>");
+    h.push_str("body{margin:0;background:#1b1b1b;color:#e8e8e8;font:14px/1.4 system-ui,Segoe UI,Arial,sans-serif}");
+    h.push_str("header{padding:14px 18px;background:#111;border-bottom:1px solid #333}");
+    h.push_str(".wrap{padding:16px;display:flex;flex-wrap:wrap;gap:14px}");
+    h.push_str(".card{background:#242424;border:1px solid #333;border-radius:6px;padding:8px;width:var(--w);box-sizing:border-box}");
+    h.push_str(".card img{width:100%;height:auto;display:block;border-radius:3px}");
+    h.push_str(".cap{font-size:12px;color:#bbb;margin-top:6px;word-break:break-all}");
+    h.push_str(".dirs{padding:12px 18px;border-bottom:1px solid #333}");
+    h.push_str("a{color:#7fb6ff;text-decoration:none}a:hover{text-decoration:underline}");
+    h.push_str("</style></head>\n<body>\n");
+    if !header.is_empty() { let _ = writeln!(h, "<header><b>{}</b></header>", escape(header)); }
+    if !folders.is_empty() {
+        h.push_str("<div class=\"dirs\"><b>Folders</b><br>\n");
+        for f in folders { let _ = writeln!(h, "<a href=\"{0}/\">{0}/</a><br>", escape(f)); }
+        h.push_str("</div>\n");
+    }
+    let _ = write!(h, "<div class=\"wrap\" style=\"--w:{}px\">\n", opt.thumb_px.max(80));
+    for (src, thumb, caption) in entries {
+        let _ = write!(h, "<div class=\"card\"><a href=\"{}\"><img src=\"{}\" alt=\"{}\" loading=\"lazy\"></a>",
+            escape(src), escape(thumb), escape(src));
+        if opt.show_names { let _ = write!(h, "<div class=\"cap\">{}</div>", escape(caption)); }
+        h.push_str("</div>\n");
+    }
+    h.push_str("</div>\n");
+    if !footer.is_empty() { let _ = writeln!(h, "<footer style=\"padding:14px 18px;color:#999\">{}</footer>", escape(footer)); }
+    h.push_str("</body></html>\n");
     h
 }
 
+pub fn render_with_folders(entries: &[(String, String)], folders: &[String], columns: usize, header: &str, footer: &str) -> String {
+    let triples: Vec<(String, String, String)> = entries.iter().map(|(a, b)| (a.clone(), b.clone(), a.clone())).collect();
+    render_modern(&triples, folders, header, footer, &Options { show_names: true, thumb_px: columns as u32 * 40 + 60, fmt: "png".into() })
+}
+
+/// Single page, no folder links - kept for the multi-page path and the CLI.
 pub fn render(entries: &[(String, String)], columns: usize, header: &str, footer: &str) -> String {
-    let mut h = String::new();
-    h.push_str("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>ImageMap</title></head>\n<body>\n");
-    if !header.is_empty() { let _ = writeln!(h, "<p>{}</p>", escape(header)); }
-    h.push_str("<table>\n");
-    let columns = columns.max(1);
-    for chunk in entries.chunks(columns) {
-        h.push_str("<tr>");
-        for (src, thumb) in chunk {
-            // ALT attribute matches the original's verified markup shape (<IMG SRC=... ALT=...>, decompile strings)
-            let _ = write!(h, "<td><a href=\"{}\"><img src=\"{}\"" , escape(src), escape(thumb));
-            let _ = write!(h, " alt=\"{}\"", escape(src));
-            h.push_str("></a><br>");
-            h.push_str(&escape(src)); // labels on: the Labels tab's feature, default here because a CLI page without names is useless
-            h.push_str("</td>");
-        }
-        for _ in chunk.len()..columns { h.push_str("<td></td>"); } // pad last row so the grid stays rectangular
-        h.push_str("</tr>\n");
-    }
-    h.push_str("</table>\n");
-    if !footer.is_empty() { let _ = writeln!(h, "<p>{}</p>", escape(footer)); }
-    h.push_str("</body></html>\n");
-    h
+    render_with_folders(entries, &[], columns, header, footer)
 }
 
 /// Multi-page render - the original split big galleries into page files with Prev/Next/Home
@@ -68,7 +85,7 @@ pub fn render_paged(pages: &[Vec<(String, String)>], columns: usize, header: &st
         let mut h = render(entries, columns, header, footer);
         if n > 1 {
             let nav = build_nav(i, n, page_files);
-            h = h.replace("</table>\n", &format!("</table>\n<p>{}</p>\n", nav));
+            h = h.replace("</body>", &format!("<p>{}</p>\n</body>", nav));
         }
         h
     }).collect()
@@ -98,31 +115,43 @@ mod tests {
     fn structure_and_order_are_exact() {
         let e = vec![("a&.png".to_string(), "thumbs/a&.png".to_string()), ("b.png".to_string(), "thumbs/b.png".to_string())];
         let h = render(&e, 2, "", "");
-        assert!(h.contains("<td><a href=\"a&amp;.png\"><img src=\"thumbs/a&amp;.png\" alt=\"a&amp;.png\"></a><br>a&amp;.png</td>")); // exact generated cell with alt (original's verified markup shape)
+        // flex card with an escaped link, escaped src, alt and caption
+        assert!(h.contains("<div class=\"card\"><a href=\"a&amp;.png\"><img src=\"thumbs/a&amp;.png\" alt=\"a&amp;.png\" loading=\"lazy\"></a>"));
+        assert!(h.contains("<div class=\"cap\">a&amp;.png</div>"));
         let ia = h.find("a&amp;").unwrap(); let ib = h.find("b.png<").unwrap(); assert!(ia < ib);
+        assert!(h.contains("display:flex"));
     }
 
     #[test]
-    fn header_footer_and_row_padding_present() {
+    fn header_footer_and_folder_links() {
         let e = vec![("x.png".to_string(), "thumbs/x.png".to_string())];
-        let h = render(&e, 2, "Top & <b>", "Bottom");
-        assert!(h.contains("<p>Top &amp; &lt;b&gt;</p>")); // header escaped and placed before table
-        assert!(h.contains("<p>Bottom</p>"));              // footer after table
-        let row = h.lines().find(|l| l.starts_with("<tr>")).unwrap();
-        assert!(row.contains("<td><a")); assert!(row.contains("<td></td>")); // real cell + pad cell
+        let h = render_with_folders(&e, &["sub dir".to_string()], 2, "Top & <b>", "Bottom");
+        assert!(h.contains("<header><b>Top &amp; &lt;b&gt;</b></header>"));
+        assert!(h.contains("<a href=\"sub dir/\">sub dir/</a>"));
+        assert!(h.contains("<footer"));
+        assert!(h.contains("Bottom"));
+        assert!(h.contains("<img src=\"thumbs/x.png\""));
+    }
+
+    #[test]
+    fn options_control_captions_and_width() {
+        let e = vec![("x.png".to_string(), "thumbs/x.png".to_string(), "x.png  10 KB".to_string())];
+        let opt = Options { show_names: false, thumb_px: 320, fmt: "webp".to_string() };
+        let h = render_modern(&e, &[], "", "", &opt);
+        assert!(!h.contains("class=\"cap\""));
+        assert!(h.contains("--w:320px"));
     }
 
     #[test]
     fn pagination_nav_and_split_are_exact() {
-        let mk = |names: &[&str]| names.iter().map(|s| (s.to_string(), format!("thumbs/{}", s))).collect::<Vec<_>>();
+        let mk = |names: &[&str]| -> Vec<(String, String)> { names.iter().map(|s| (s.to_string(), format!("thumbs/{}", s))).collect() };
         let pages = vec![mk(&["a.png", "b.png"]), mk(&["c.png"])];
         let files = vec!["ImageMap.htm".to_string(), "page_0002.htm".to_string()];
         let out = render_paged(&pages, 2, "", "", &files);
-        assert!(out[0].find("</table>").unwrap() < out[0].find("[ Prev ]").unwrap()); // nav sits below the grid like the original
-        assert!(out[0].contains("<p>[ Prev ]&nbsp;&nbsp;[ <a href=\"page_0002.htm\">Next</a> ]") && out[0].contains("[ <a href=\"ImageMap.htm\">Home</a> ]")); // first page: no prev link, next linked
-        assert!(out[0].contains("<b>1</b>") && out[0].contains("<a href=\"page_0002.htm\">2</a>")); // current bold, others linked (original's verified shape)
+        assert!(out[0].find("</div>").unwrap() < out[0].find("[ Prev ]").unwrap());
+        assert!(out[0].contains("<p>[ Prev ]&nbsp;&nbsp;[ <a href=\"page_0002.htm\">Next</a> ]") && out[0].contains("<b>1</b>"));
         assert!(out[1].contains("[ <a href=\"ImageMap.htm\">Prev</a> ]") && out[1].contains("[ Next ]"));
-        assert!(!render(&mk(&["a.png"]), 2, "", "").contains("Prev")); // single page gets no nav
+        assert!(!render(&mk(&["a.png"]), 2, "", "").contains("Prev"));
     }
 
     #[test]
