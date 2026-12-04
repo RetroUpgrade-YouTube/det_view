@@ -1,5 +1,44 @@
 # Changelog
 
+## 1.0.16 - 2026-12-04
+
+### Fixed
+- **EXIF was read with the wrong base offset.** Tag values are relative to the TIFF header,
+  which sits ~30 bytes into a JPEG but at 0 in a raw file; without the base, JPEG strings
+  came back truncated ("NIKON CORPORATION" read as "RPORATION") and the rationals were lost.
+  Camera, lens, ISO, aperture, shutter, focal length and date now all read from JPEGs.
+- **Nikon lens names are read from the maker note** (tag 0x0084), which is where a D800
+  actually records them - the standard IFDs have no lens tag at all.
+- **Raw thumbnails now honour the camera rotation**, from either container (JPEG or TIFF).
+- **Shortcuts were dead whenever any widget had focus** - the "is the user typing?" test was
+  "something has focus", so arrows, RETURN and CTRL+C all stopped working. It now only defers
+  to a dialog or the folder field.
+- **The first thumbnail row was shifted a cell**: the empty-space target was allocated inside
+  the grid, taking a slot in the row.
+- **Clicking empty space did not clear the selection**; it now does, and offers New Folder,
+  Select all and Refresh on the right button.
+- **The rubber band selected nothing** - it hit-tested before the tiles existed. It is
+  resolved after the tiles, works in any drag direction, and is drawn as a visible blue box.
+- **Thumbnail captions straddled the tile edge**; the caption block is inside the tile now.
+- **Typing in Rename/Describe reverted every keystroke** and backspace did nothing: the text
+  buffer was rebuilt from the model each frame. It is a real buffer now; rename also warns
+  when the target name exists, and switches to the series dialog for a multi-selection.
+- **Dialogs outlived their folder** (Transform, Lightbox, Image properties) and crashed;
+  any dialog now closes when the folder changes.
+- **The contact sheet was close to unusable**: nearest-neighbour resampling, images pinned
+  top-left, and labels drawn on top of the pictures. It now reserves a label band, centres
+  with margins, and resamples with CatmullRom.
+- **The HTML gallery used the same resampling** and a low JPEG quality; both raised, stale
+  thumbnails are cleared on rebuild, and it warns when it will overwrite an existing page.
+- **Lightbox did not refresh the grid after renaming.**
+- **The quick bar carried the slide interval and mirror/flip buttons** that live elsewhere.
+- Folder-pane names are left-bound; **descript.ion "Describe" is retired** as requested.
+
+### Added
+- A **crash log** at `%LOCALAPPDATA%\det_view\crash.log` (message, location, backtrace).
+- Transforms run inside `catch_unwind`, so one bad file cannot take the window down.
+- HTML gallery: hide the file extension in captions.
+
 ## 1.0.15 - 2026-12-04
 
 ### Fixed

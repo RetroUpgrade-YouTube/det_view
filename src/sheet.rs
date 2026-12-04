@@ -66,26 +66,47 @@ pub fn render_named(cells: &[(ImageBuffer<Rgb<u8>, Vec<u8>>, u32, u32)], labels:
     let sizes: Vec<(u32, u32)> = cells.iter().map(|(img, _, _)| (img.width(), img.height())).collect();
     let (sw, sh, rects) = layout(&sizes, columns, cell);
     let mut sheet: RgbImage = ImageBuffer::from_fn(sw, sh, |_, _| Rgb([255, 255, 255])); // white fill, documented above
-    for ((img, _, _), (x, y, fw, fh)) in cells.iter().zip(rects.iter()) {
-        let fit = image::imageops::resize(img, *fw, *fh, image::imageops::FilterType::Nearest); // nearest = exactly reproducible
-        for py in 0..fit.height() { for px in 0..fit.width() {
-            sheet.put_pixel(x + px, y + py, *fit.get_pixel(px, py));
-        }}
+    // a label band is reserved INSIDE the cell so text never lands on the picture,
+    // and the image is centred in what is left, with a small margin (Detlef)
+    let band = if opts.labels { bitmap_font::H as u32 + 3 } else { 0 };
+    let margin = 3u32;
+    for ((img, _, _), (x, y, _fw, _fh)) in cells.iter().zip(rects.iter()) {
+        // the cell, not the fitted rect, is what we lay out inside
+        let avail_w = cell.saturating_sub(margin * 2).max(1);
+        let avail_h = cell.saturating_sub(band).saturating_sub(margin * 2).max(1);
+        let (iw, ih) = (img.width().max(1) as f32, img.height().max(1) as f32);
+        let scale = (avail_w as f32 / iw).min(avail_h as f32 / ih);
+        let (dw, dh) = (((iw * scale) as u32).max(1), ((ih * scale) as u32).max(1));
+        // CatmullRom keeps detail; nearest-neighbour made the sheet look like a 1998 collage
+        let fit = image::imageops::resize(img, dw, dh, image::imageops::FilterType::CatmullRom);
+        let ox = x + margin + (avail_w.saturating_sub(dw)) / 2;
+        let oy = y + margin + (avail_h.saturating_sub(dh)) / 2;
+        let (limit_w, limit_h) = (sheet.width(), sheet.height());
+        for py in 0..fit.height() {
+            for px in 0..fit.width() {
+                let (dx, dy) = (ox + px, oy + py);
+                if dx < limit_w && dy < limit_h {
+                    sheet.put_pixel(dx, dy, *fit.get_pixel(px, py));
+                }
+            }
+        }
     }
     if opts.labels {
         // label band: the strip under each thumbnail inside its cell; centered placement is ours
         for (i, (_, _, _)) in cells.iter().enumerate() {
             let Some(name) = labels.get(i) else { continue };
-            let (cx0, cy0, fw, fh) = rects[i];
+            let (cx0, cy0, _fw, _fh) = rects[i];
             if name.is_empty() { continue; }
-            let band_y = cy0 + fh; // right below the fitted thumbnail
+            // the band reserved above: bottom strip of the cell
+            let band_y = cy0 + cell.saturating_sub(band);
             let (tw, _) = bitmap_font::text_size(name);
             let x0 = match opts.align {
-                Align::Left => cx0,
-                Align::Center => cx0 + cell.saturating_sub(tw) / 2,
-                Align::Right => cx0 + cell.saturating_sub(tw),
+                Align::Left => cx0 + margin,
+                Align::Center => cx0 + (cell.saturating_sub(tw)) / 2,
+                Align::Right => cx0 + cell.saturating_sub(tw).saturating_sub(margin),
             };
-            bitmap_font::draw_text(&mut sheet, name, x0, band_y.min(sh.saturating_sub(bitmap_font::H)));
+            let max_x = sheet.width().saturating_sub(tw);
+            bitmap_font::draw_text(&mut sheet, name, x0.min(max_x), band_y.min(sh.saturating_sub(bitmap_font::H)));
         }
     }
     if let Some(h) = &opts.header { draw_line(&mut sheet, h, opts.align); }
@@ -176,16 +197,20 @@ mod tests {
         let b = render_named(&cells, &["a.png".to_string()], 1, 32, &opts_off);
         assert_eq!(a.into_raw(), b.into_raw()); // labels off -> byte-identical to plain default
         let a = render_named(&cells, &["a.png".to_string()], 1, 32, &opts_off);
-        assert_eq!(ink_box(&a), Some((0, 0, 3, 1))); // only the thumbnail has ink when text is off
+        let plain_box = ink_box(&a).unwrap();
+        // the image is inset by a margin and centred, not pinned to the top left
+        assert!(plain_box.0 >= 2 && plain_box.1 >= 2, "margin: {:?}", plain_box);
+        let left_gap = plain_box.0;
+        let right_gap = a.width().saturating_sub(plain_box.2 + 1);
+        assert!(left_gap.abs_diff(right_gap) <= 1, "not centred: {:?}", (left_gap, right_gap));
 
         let opts_on = TextOptions { labels: true, header: None, footer: None, align: Align::Center };
         let labeled = render_named(&cells, &["a.png".to_string()], 1, 32, &opts_on);
         let box_ = ink_box(&labeled).unwrap();
-        // label ink extends the box below the thumbnail band (thumbnail rows 0..1 only)
-        assert!(box_.3 > 1); // so max_y must reach into label territory
-        assert_eq!((box_.0, box_.1), (0, 0)); // ...starting below the thumbnail top-left ink
-        // thumbnail region itself unchanged by labeling
-        assert_eq!(*labeled.get_pixel(0, 0), Rgb([0, 0, 0]));
+        // the label sits in its own band below the picture, never on top of it
+        assert!(box_.3 > plain_box.3, "label should extend below the image");
+        // the picture itself is unchanged by labelling
+        assert_eq!(*labeled.get_pixel(plain_box.0, plain_box.1), Rgb([0, 0, 0]));
     }
 
     #[test]

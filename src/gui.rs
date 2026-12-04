@@ -101,6 +101,7 @@ struct App {
     sheet_for: Option<PathBuf>,
     fs_only_sel: bool,
     path_edit: String,
+    path_focus: bool,
     sel_anchor: Option<usize>,
     focus_path: bool,
     was_list: bool,
@@ -108,6 +109,7 @@ struct App {
     gal_px: u32,
     gal_fmt: String,
     gal_show_name: bool,
+    gal_strip_ext: bool,
     gal_dialog: bool,
     conv_dir: String,
     conv_overwrite: u8,
@@ -131,6 +133,11 @@ struct App {
     sheet_show_size: bool,
     show_about: bool,
     show_keys: bool,
+    props_path: Option<PathBuf>,
+    dlg_root: Option<PathBuf>,
+    dlg_buf: String,
+    dlg_buf_focus: bool,
+    dlg_for: Option<PathBuf>,
     show_cache: bool,
     props_tab: u8,
     tf_ops: [bool; 5],
@@ -242,6 +249,7 @@ impl App {
             sheet_for: None,
             fs_only_sel: true,
             path_edit: String::new(),
+            path_focus: false,
             sel_anchor: None,
             focus_path: false,
             was_list: false,
@@ -249,6 +257,7 @@ impl App {
             gal_px: 220,
             gal_fmt: "JPG".to_string(),
             gal_show_name: true,
+            gal_strip_ext: false,
             gal_dialog: false,
             conv_dir: String::new(),
             conv_overwrite: 0,
@@ -272,6 +281,11 @@ impl App {
             sheet_show_size: true,
             show_about: false,
             show_keys: false,
+            props_path: None,
+            dlg_root: None,
+            dlg_buf: String::new(),
+            dlg_buf_focus: false,
+            dlg_for: None,
             show_cache: false,
             props_tab: 0,
             tf_ops: [false; 5],
@@ -434,7 +448,8 @@ impl App {
         self.selected = None;
         self.hits = 0;
         self.misses = 0;
-        self.descripts = descript::load(&root);
+        // descript.ion is retired (Detlef): XMP or AI-generated keywords are the future
+        self.descripts = std::collections::HashMap::new();
 
         let skip_system = !self.show_system;
         let previous_dirs = self.dirs.clone();
@@ -536,7 +551,7 @@ impl App {
                             let mut head = vec![0u8; 2 * 1024 * 1024];
                             let n = f.read(&mut head).unwrap_or(0);
                             head.truncate(n);
-                            let o = legacy::exif::orientation(&head);
+                            let o = legacy::exif::orientation_from_bytes(&head);
                             if o > 1 { return legacy::exif::apply_orientation(img, o); }
                         }
                     }
@@ -962,6 +977,7 @@ impl App {
         m.insert("gal_px".to_string(), self.gal_px.to_string());
         m.insert("gal_fmt".to_string(), self.gal_fmt.clone());
         m.insert("gal_show_name".to_string(), (self.gal_show_name as u8).to_string());
+        m.insert("gal_strip_ext".to_string(), (self.gal_strip_ext as u8).to_string());
         m.insert("conv_dir".to_string(), self.conv_dir.clone());
         m.insert("conv_overwrite".to_string(), self.conv_overwrite.to_string());
         m.insert("conv_remove".to_string(), (self.conv_remove as u8).to_string());
@@ -1007,6 +1023,7 @@ impl App {
         if let Some(v) = num("gal_px") { self.gal_px = v.clamp(80, 800); }
         if let Some(v) = m.get("gal_fmt") { self.gal_fmt = v.clone(); }
         if let Some(v) = num("gal_show_name") { self.gal_show_name = v == 1; }
+        if let Some(v) = num("gal_strip_ext") { self.gal_strip_ext = v == 1; }
         if let Some(v) = m.get("conv_dir") { self.conv_dir = v.clone(); }
         if let Some(v) = num("conv_overwrite") { self.conv_overwrite = v as u8; }
         if let Some(v) = num("conv_remove") { self.conv_remove = v == 1; }
@@ -1354,11 +1371,17 @@ impl App {
         self.bg_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
         let cancel_gal = self.bg_cancel.clone();
         let (tx, rx) = std::sync::mpsc::channel();
-        let (gal_px, gal_fmt, gal_show_name) = (self.gal_px, self.gal_fmt.clone(), self.gal_show_name);
+        let (gal_px, gal_fmt, gal_show_name, gal_strip) = (self.gal_px, self.gal_fmt.clone(), self.gal_show_name, self.gal_strip_ext);
         self.bg_label = format!("building HTML gallery from {} images...", files.len());
         std::thread::spawn(move || {
             let thumbs = page_dir.join("thumbs");
             let dst = page_dir.join("ImageMap.htm");
+            // rebuilding must not leave last run's images behind
+            if thumbs.exists() {
+                if let Ok(rd) = std::fs::read_dir(&thumbs) {
+                    for e in rd.flatten() { let _ = std::fs::remove_file(e.path()); }
+                }
+            }
             if std::fs::create_dir_all(&thumbs).is_err() {
                 let _ = tx.send(("HTML gallery: cannot create the thumbs folder".to_string(), None));
                 return;
@@ -1368,7 +1391,7 @@ impl App {
                 if cancel_gal.load(std::sync::atomic::Ordering::Relaxed) { break; }
                 let img = match legacy::load_any(p) { Ok(i) => i, Err(_) => continue };
                 let (fw, fh) = sheet::fit_size(img.width(), img.height(), gal_px);
-                let fit = image::imageops::resize(&img.to_rgb8(), fw, fh, image::imageops::FilterType::Nearest);
+                let fit = image::imageops::resize(&img.to_rgb8(), fw, fh, image::imageops::FilterType::CatmullRom);
                 let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
                 let stem = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
                 // the thumbnail format follows the dialog
@@ -1384,11 +1407,13 @@ impl App {
                     image::DynamicImage::ImageRgb8(fit.clone()).save(&out_path).is_ok()
                 } else {
                     let mut f = match std::fs::File::create(&out_path) { Ok(f) => f, Err(_) => continue };
-                    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut f, 88);
+                    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut f, 92);
                     enc.encode_image(&fit).is_ok()
                 };
                 if !written { continue; }
-                let caption = if gal_show_name { name.clone() } else { String::new() };
+                let caption = if gal_show_name {
+                    if gal_strip { stem.clone() } else { name.clone() }
+                } else { String::new() };
                 entries.push((name, format!("thumbs/{}.{}", stem, ext), caption));
             }
             // subfolders are listed too, so the page is not a dead end
@@ -1442,32 +1467,21 @@ impl App {
         for path in &paths {
             let mut good = true;
             for op in ops {
-                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-                let is_jpeg = ext == "jpg" || ext == "jpeg";
-                let unit = |r: Result<u8, String>| -> Result<(), String> { r.map(|_| ()) };
-                let res: Result<(), String> = match op {
-                    0 => {
-                        if is_jpeg {
-                            (0..3).try_for_each(|_| legacy::exif::rotate_jpeg_file(path).map(|_| ()))
-                        } else {
-                            legacy::load_any(path).and_then(|i| i.rotate270().save(path).map_err(|e| e.to_string()))
-                        }
+                // one image must never take the window down: a panic is caught, logged
+                // by the crash hook, and the run continues (Detlef saw a crash after
+                // the rotation had already been written)
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    apply_one_transform(path, *op)
+                }));
+                match outcome {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => { good = false; last = e; break; }
+                    Err(_) => {
+                        good = false;
+                        last = "internal error while transforming".to_string();
+                        break;
                     }
-                    1 => {
-                        if is_jpeg {
-                            (0..2).try_for_each(|_| legacy::exif::rotate_jpeg_file(path).map(|_| ()))
-                        } else {
-                            legacy::load_any(path).and_then(|i| i.rotate180().save(path).map_err(|e| e.to_string()))
-                        }
-                    }
-                    2 => {
-                        if is_jpeg { unit(legacy::exif::rotate_jpeg_file(path)) }
-                        else { legacy::load_any(path).and_then(|i| i.rotate90().save(path).map_err(|e| e.to_string())) }
-                    }
-                    3 => legacy::load_any(path).and_then(|i| flip::apply(&i, false).save(path).map_err(|e| e.to_string())),
-                    _ => legacy::load_any(path).and_then(|i| flip::apply(&i, true).save(path).map_err(|e| e.to_string())),
-                };
-                if let Err(e) = res { good = false; last = e; break; }
+                }
             }
             if good { ok += 1; } else { failed += 1; }
             self.preview_cache.remove(path);
@@ -1512,6 +1526,36 @@ impl App {
         };
         let root = self.root.clone();
         self.scan(root);
+    }
+}
+
+/// One transform, on a file. JPEG rotations rewrite the orientation tag (lossless);
+/// anything else is decoded and re-encoded.
+fn apply_one_transform(path: &std::path::Path, op: u8) -> Result<(), String> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let is_jpeg = ext == "jpg" || ext == "jpeg";
+    let unit = |r: Result<u8, String>| -> Result<(), String> { r.map(|_| ()) };
+    match op {
+        0 => {
+            if is_jpeg {
+                (0..3).try_for_each(|_| legacy::exif::rotate_jpeg_file(path).map(|_| ()))
+            } else {
+                legacy::load_any(path).and_then(|i| i.rotate270().save(path).map_err(|e| e.to_string()))
+            }
+        }
+        1 => {
+            if is_jpeg {
+                (0..2).try_for_each(|_| legacy::exif::rotate_jpeg_file(path).map(|_| ()))
+            } else {
+                legacy::load_any(path).and_then(|i| i.rotate180().save(path).map_err(|e| e.to_string()))
+            }
+        }
+        2 => {
+            if is_jpeg { unit(legacy::exif::rotate_jpeg_file(path)) }
+            else { legacy::load_any(path).and_then(|i| i.rotate90().save(path).map_err(|e| e.to_string())) }
+        }
+        3 => legacy::load_any(path).and_then(|i| flip::apply(&i, false).save(path).map_err(|e| e.to_string())),
+        _ => legacy::load_any(path).and_then(|i| flip::apply(&i, true).save(path).map_err(|e| e.to_string())),
     }
 }
 
@@ -1612,9 +1656,11 @@ impl App {
                 if self.sel_path().is_some() { self.dlg = Some(Dlg::ConfirmDelete); }
             }
             Act::CopyTo => {
+                self.dlg_buf = self.root.display().to_string();
                 self.dlg = Some(Dlg::CopyTo(self.root.display().to_string()));
             }
             Act::MoveTo => {
+                self.dlg_buf = self.root.display().to_string();
                 self.dlg = Some(Dlg::MoveTo(self.root.display().to_string()));
             }
             Act::Rename => {
@@ -1622,6 +1668,8 @@ impl App {
                     self.dlg = Some(Dlg::RenameSeries);
                 } else if let Some(p) = self.sel_path() {
                     let n = p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+                    self.dlg_buf = n.clone();
+                    self.dlg_for = Some(p);
                     self.dlg = Some(Dlg::Rename(n));
                 }
             }
@@ -1629,6 +1677,7 @@ impl App {
                 if let Some(p) = self.sel_path() {
                     let key = p.file_name().map(|f| f.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
                     let cur = self.descripts.get(&key).cloned().unwrap_or_default();
+                    self.dlg_buf = cur.clone();
                     self.dlg = Some(Dlg::Describe(cur));
                 }
             }
@@ -1643,6 +1692,7 @@ impl App {
             Act::OpenFolder => {
                 // "Open" should mean open a folder - Open and Preview were the same
                 // thing before (Detlef)
+                self.dlg_buf = self.root.display().to_string();
                 self.dlg = Some(Dlg::OpenFolder(self.root.display().to_string()));
             }
             Act::Props => {
@@ -1745,6 +1795,26 @@ impl App {
 
     /// Dialog windows: rename, copy/move to, describe, delete confirm, options.
     fn show_dialogs(&mut self, ctx: &egui::Context) {
+        // every dialog is tied to the folder it was opened in; a folder change closes
+        // it instead of letting it read files that are no longer there (Detlef saw
+        // crashes in Transform, Lightbox and Image properties)
+        if self.dlg.is_some() || self.lb_open || self.gal_dialog {
+            match &self.dlg_root {
+                None => self.dlg_root = Some(self.root.clone()),
+                Some(r) if r != &self.root => {
+                    self.dlg = None;
+                    self.lb_open = false;
+                    self.gal_dialog = false;
+                    self.dlg_root = None;
+                    self.props_path = None;
+                    self.tf_path = None;
+                    return;
+                }
+                _ => {}
+            }
+        } else {
+            self.dlg_root = None;
+        }
         if matches!(self.dlg, Some(Dlg::Transform)) {
             self.show_transform_dialog(ctx);
             return;
@@ -1769,10 +1839,16 @@ impl App {
             let mut keep = true;
             let mut cancel = false;
             let mut commit = false;
-            let mut buf = match &d {
-                Dlg::Rename(s) | Dlg::CopyTo(s) | Dlg::MoveTo(s) | Dlg::Describe(s) | Dlg::OpenFolder(s) => s.clone(),
-                Dlg::ConfirmDelete | Dlg::RenameSeries | Dlg::SheetOptions | Dlg::Convert | Dlg::Props | Dlg::Transform => String::new(),
-            };
+            // follow the selection while the dialog is open, but only when the name
+            // field is not being typed in
+            if matches!(d, Dlg::Rename(_)) && !self.dlg_buf_focus {
+                if let Some(p) = self.sel_path() {
+                    if self.dlg_for.as_ref() != Some(&p) {
+                        self.dlg_buf = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                        self.dlg_for = Some(p);
+                    }
+                }
+            }
             let title = match &d {
                 Dlg::RenameSeries => "Rename series",
                 Dlg::SheetOptions => "Contact sheet",
@@ -1791,61 +1867,61 @@ impl App {
                     Dlg::ConfirmDelete => {
                         let n = self.sel_path().map(|p| p.file_name().unwrap_or_default().to_string_lossy().to_string()).unwrap_or_default();
                         ui.label(format!("Delete {} permanently?", n));
-                        ui.label(egui::RichText::new("(the original uses the recycle bin; this does not)").small().weak());
-                    }
-                    Dlg::Convert => {}
-                    Dlg::Props => {}
-                    Dlg::Transform => {}
-                    Dlg::Props => {}
-                    Dlg::OpenFolder(_) => {
-                        let target = PathBuf::from(buf.trim());
-                        if target.is_dir() {
-                            self.scan(target);
-                        } else {
-                            self.status = format!("not a folder: {}", buf.trim());
-                        }
+                        ui.label(egui::RichText::new("(the original uses the recycle bin; this does not)").weak());
                     }
                     Dlg::CopyTo(_) | Dlg::MoveTo(_) => {
                         ui.label("target folder:");
-                        ui.text_edit_singleline(&mut buf);
+                        let r = ui.text_edit_singleline(&mut self.dlg_buf);
+                        self.dlg_buf_focus = r.has_focus();
                     }
                     Dlg::Rename(_) => {
                         ui.label("new name:");
-                        ui.text_edit_singleline(&mut buf);
+                        let r = ui.text_edit_singleline(&mut self.dlg_buf);
+                        self.dlg_buf_focus = r.has_focus();
+                        if let Some(src) = self.sel_path() {
+                            let target = src.with_file_name(self.dlg_buf.trim());
+                            if target != src && target.exists() {
+                                ui.label(egui::RichText::new("that name already exists - it would be replaced")
+                                    .color(egui::Color32::from_rgb(220, 120, 80)));
+                            }
+                        }
                     }
                     Dlg::Describe(_) => {
                         ui.label("description:");
-                        ui.text_edit_singleline(&mut buf);
+                        let r = ui.text_edit_singleline(&mut self.dlg_buf);
+                        self.dlg_buf_focus = r.has_focus();
                     }
-                    Dlg::RenameSeries => {}
-                    Dlg::SheetOptions => {}
-                    Dlg::Convert => {}
-                    Dlg::OpenFolder(_) => {}
+                    Dlg::OpenFolder(_) => {
+                        ui.label("folder:");
+                        let r = ui.text_edit_singleline(&mut self.dlg_buf);
+                        self.dlg_buf_focus = r.has_focus();
+                    }
+                    _ => {}
                 }
                 ui.horizontal(|ui| {
-                    let ok = ui.button("OK").clicked();
-                    if ok { commit = true; }
+                    if ui.button("OK").clicked() { commit = true; }
                     if ui.button("Cancel").clicked() { cancel = true; }
                 });
             });
             if cancel { keep = false; }
             if commit {
+                let buf = self.dlg_buf.trim().to_string();
                 match d {
-                    Dlg::Props => {}
-                    Dlg::Transform => {}
+                    Dlg::Props | Dlg::Transform => {}
                     Dlg::Convert => { self.do_convert(); }
                     Dlg::OpenFolder(_) => {
-                        let target = PathBuf::from(buf.trim());
-                        if target.is_dir() {
-                            self.scan(target);
-                        } else {
-                            self.status = format!("not a folder: {}", buf.trim());
-                        }
+                        let target = PathBuf::from(&buf);
+                        if target.is_dir() { self.scan(target); }
+                        else { self.status = format!("not a folder: {buf}"); }
                     }
                     Dlg::ConfirmDelete => {
                         if let Some(p) = self.sel_path() {
                             match std::fs::remove_file(&p) {
-                                Ok(()) => { self.status = format!("deleted {}", p.display()); let root = self.root.clone(); self.scan(root); }
+                                Ok(()) => {
+                                    self.status = format!("deleted {}", p.display());
+                                    let root = self.root.clone();
+                                    self.scan(root);
+                                }
                                 Err(e) => self.status = format!("delete failed: {e}"),
                             }
                         }
@@ -1853,12 +1929,16 @@ impl App {
                     Dlg::CopyTo(_) | Dlg::MoveTo(_) => {
                         let move_it = matches!(d, Dlg::MoveTo(_));
                         if let Some(src) = self.sel_path() {
-                            let dst_dir = PathBuf::from(buf.trim());
+                            let dst_dir = PathBuf::from(&buf);
                             if let Some(name) = src.file_name() {
                                 let dst = dst_dir.join(name);
                                 let r = if move_it { std::fs::rename(&src, &dst) } else { std::fs::copy(&src, &dst).map(|_| ()) };
                                 match r {
-                                    Ok(()) => self.status = format!("{} -> {}", if move_it { "moved" } else { "copied" }, dst.display()),
+                                    Ok(()) => {
+                                        self.status = format!("{} -> {}", if move_it { "moved" } else { "copied" }, dst.display());
+                                        let root = self.root.clone();
+                                        self.scan(root);
+                                    }
                                     Err(e) => self.status = format!("failed: {e}"),
                                 }
                             }
@@ -1866,21 +1946,29 @@ impl App {
                     }
                     Dlg::Rename(_) => {
                         if let Some(src) = self.sel_path() {
-                            let dst = src.with_file_name(buf.trim());
-                            match std::fs::rename(&src, &dst) {
-                                Ok(()) => { self.status = format!("renamed -> {}", dst.file_name().unwrap_or_default().to_string_lossy()); let root = self.root.clone(); self.scan(root); }
-                                Err(e) => self.status = format!("rename failed: {e}"),
+                            let dst = src.with_file_name(&buf);
+                            if buf.is_empty() {
+                                self.status = "rename needs a name".into();
+                            } else if dst != src && dst.exists() {
+                                // never silently replace an existing file
+                                self.status = format!("rename refused: {} already exists", buf);
+                            } else {
+                                match std::fs::rename(&src, &dst) {
+                                    Ok(()) => {
+                                        self.status = format!("renamed -> {}", buf);
+                                        let root = self.root.clone();
+                                        self.scan(root);
+                                    }
+                                    Err(e) => self.status = format!("rename failed: {e}"),
+                                }
                             }
                         }
                     }
-                    Dlg::RenameSeries => {}
-                    Dlg::SheetOptions => {}
+                    Dlg::RenameSeries | Dlg::SheetOptions => {}
                     Dlg::Describe(_) => {
                         if let Some(src) = self.sel_path() {
-                            let key = src.file_name().map(|f| f.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
                             let name = src.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-                            let _ = key;
-                            match descript::set(&self.root, &name, buf.trim()) {
+                            match descript::set(&self.root, &name, &buf) {
                                 Ok(()) => {
                                     self.descripts = descript::load(&self.root);
                                     self.status = format!("description saved for {name}");
@@ -1891,6 +1979,7 @@ impl App {
                     }
                 }
                 self.dlg = None;
+                self.dlg_buf_focus = false;
             } else if keep {
                 self.dlg = Some(d);
             }
@@ -2338,6 +2427,13 @@ impl App {
             .default_pos([260.0, 170.0]).open(&mut win_open).show(ctx, |ui| {
                 ui.label(format!("{} image(s)", n));
                 ui.checkbox(&mut self.gal_show_name, "file name under each image");
+                ui.checkbox(&mut self.gal_strip_ext, "hide the file extension in the caption");
+                let existing: Vec<&str> = ["ImageMap.htm", "thumbs"]
+                    .into_iter().filter(|n| self.root.join(n).exists()).collect();
+                if !existing.is_empty() {
+                    ui.label(egui::RichText::new(format!("{} already exists here and will be replaced",
+                        existing.join(" and "))).color(egui::Color32::from_rgb(220, 150, 60)));
+                }
                 ui.horizontal(|ui| {
                     ui.label("Image size");
                     ui.add(egui::Slider::new(&mut self.gal_px, 80..=800).suffix(" px"));
@@ -2523,7 +2619,7 @@ impl App {
                 if ui.button("Copy To...").clicked() { act = Some(Act::CopyTo); ui.close_menu(); }
                 if ui.button("Move To...").clicked() { act = Some(Act::MoveTo); ui.close_menu(); }
                 if ui.button("Rename").clicked() { act = Some(Act::Rename); ui.close_menu(); }
-                if ui.button("Describe...").clicked() { act = Some(Act::Describe); ui.close_menu(); }
+
             });
             ui.menu_button("View", |ui| {
                 if ui.button("Thumbnails").clicked() { act = Some(Act::Thumb(112)); ui.close_menu(); }
@@ -2593,7 +2689,9 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // true while a text field owns the keyboard: shortcuts must not fire then, or
         // typing a rename template also shuffled the images behind the dialog (Detlef)
-        let typing = ctx.memory(|m| m.focused().is_some());
+        // only a text field we own should swallow shortcuts; a focused scroll area or
+        // button must not (it made the arrow keys and CTRL+C dead - Detlef)
+        let typing = self.path_focus || self.dlg.is_some();
         // dark/light/auto - egui's own built-in themes; auto follows the system theme (toggle ours)
         if self.was_list != self.view_list {
             // switching views keeps the selection in sight (Detlef)
@@ -2885,6 +2983,11 @@ impl eframe::App for App {
                     }
                     if !self.status.starts_with("lightbox: rename") { self.status = format!("lightbox renamed {} file(s)", done); }
                     self.lb_order.clear(); // rebuild next open from the new state
+                    // the grid still shows the old names until we rescan (Detlef)
+                    self.lb_open = false;
+                    self.lb_sel.clear();
+                    let root = self.root.clone();
+                    self.scan(root);
                 }
             }
         }
@@ -3190,6 +3293,15 @@ impl eframe::App for App {
                 // type a folder address: RETURN navigates, ESC leaves it alone
                 let resp = ui.add(egui::TextEdit::singleline(&mut self.path_edit)
                     .desired_width(300.0).hint_text("type a folder and press RETURN"));
+                self.path_focus = resp.has_focus();
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    let target = std::path::PathBuf::from(self.path_edit.trim());
+                    if target.is_dir() {
+                        self.scan(target);
+                    } else {
+                        self.status = format!("not a folder: {}", self.path_edit.trim());
+                    }
+                }
                 if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     let target = std::path::PathBuf::from(self.path_edit.trim());
                     if target.is_dir() {
@@ -3237,17 +3349,10 @@ impl eframe::App for App {
                     self.slideshow = !self.slideshow;
                     self.last_advance = Instant::now();
                 }
-                ui.add(egui::Slider::new(&mut self.slide_secs, 0.5..=10.0).suffix("s").show_value(true));
                 if ui.button("transform").on_hover_text("rotate and mirror (Ctrl+J)").clicked() {
                     self.tf_ops = [false; 5];
+                    self.tf_path = self.sel_path();
                     if self.sel_path().is_some() { self.dlg = Some(Dlg::Transform); }
-                }
-
-                if ui.button("mirror").clicked() && self.selected.is_some() {
-                    self.do_flip_sel(false);
-                }
-                if ui.button("flip-v").clicked() && self.selected.is_some() {
-                    self.do_flip_sel(true);
                 }
                 if ui.button("contact sheet").on_hover_text("size, columns, file name and folder are configurable").clicked() {
                     self.dlg = Some(Dlg::SheetOptions);
@@ -3336,7 +3441,12 @@ impl eframe::App for App {
                     let resp = ui.horizontal(|ui| {
                         let ir = Self::draw_icon_resp(ui, 0);
                         let w = (ui.available_width() - 6.0).max(40.0);
-                        let r = ui.add_sized([w, 18.0], egui::SelectableLabel::new(false, name.clone()));
+                        // left-bound text: a sized SelectableLabel centres itself
+                        let r = ui.add_sized([w, 18.0],
+                            egui::Button::new(egui::RichText::new(name.clone()).monospace())
+                                .frame(false)
+                                .fill(egui::Color32::TRANSPARENT)
+                                .wrap_mode(egui::TextWrapMode::Truncate));
                         if ir.clicked() { r.clone() } else { r }
                     }).inner;
                     if resp.clicked() {
@@ -3535,7 +3645,7 @@ impl eframe::App for App {
                     let mut slot = 0usize;
                     let mut goto_dir: Option<PathBuf> = None;
                     if let Some(parent) = self.root.parent().map(|p| p.to_path_buf()) {
-                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(cell, cell), egui::Sense::click());
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(cell, tile_h), egui::Sense::click());
                         let bg = if self.dark_ui { egui::Color32::from_gray(30) } else { egui::Color32::from_gray(224) };
                         ui.painter().rect_filled(rect, 3.0, bg);
                         ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "..",
@@ -3546,7 +3656,7 @@ impl eframe::App for App {
                     }
                     for d in self.dirs.clone() {
                         if slot % cols == 0 && slot > 0 { ui.end_row(); }
-                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(cell, cell), egui::Sense::click());
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(cell, tile_h), egui::Sense::click());
                         let bg = if self.dark_ui { egui::Color32::from_gray(30) } else { egui::Color32::from_gray(224) };
                         ui.painter().rect_filled(rect, 3.0, bg);
                         let icon = egui::Rect::from_center_size(rect.center() - egui::vec2(0.0, 10.0), egui::vec2(cell * 0.34, cell * 0.26));
@@ -3565,46 +3675,6 @@ impl eframe::App for App {
                         slot += 1;
                     }
                     if let Some(d) = goto_dir.take() { self.scan(d); }
-                    // empty space below the tiles: a click clears, a drag draws a
-                    // selection rectangle, the right button offers actions
-                    let rest = ui.available_size_before_wrap();
-                    if rest.y > 8.0 {
-                        let (r, resp) = ui.allocate_exact_size(egui::vec2(rest.x.max(50.0), rest.y.max(8.0)), egui::Sense::click_and_drag());
-                        if resp.clicked() && self.empty_click_clears {
-                            self.sel_set.clear();
-                            self.selected = None;
-                        }
-                        if resp.drag_started() {
-                            self.band_start = ui.input(|i| i.pointer.interact_pos());
-                        }
-                        resp.context_menu(|ui| {
-                            if ui.button("New Folder").clicked() { empty_act = Some(Act::NewFolder); ui.close_menu(); }
-                            if ui.button("Select all files").clicked() { empty_act = Some(Act::SelectAll); ui.close_menu(); }
-                            if ui.button("Refresh").clicked() { empty_act = Some(Act::Refresh); ui.close_menu(); }
-                        });
-                        let _ = r;
-                    }
-                    // the rubber band is drawn after the tiles so it sits on top
-                    if let Some(start) = self.band_start {
-                        if let Some(cur) = ui.input(|i| i.pointer.interact_pos()) {
-                            let band = egui::Rect::from_two_pos(start, cur);
-                            ui.painter().rect_filled(band, 0.0, egui::Color32::from_white_alpha(26));
-                            ui.painter().rect_stroke(band, 0.0, egui::Stroke::new(1.0, egui::Color32::from_white_alpha(150)));
-                            if !ui.input(|i| i.pointer.primary_down()) {
-                                let subtract = ui.input(|i| i.modifiers.command);
-                                if !subtract { self.sel_set.clear(); }
-                                let mut first = None;
-                                for (i, r) in &self.tile_rects {
-                                    if r.intersects(band) {
-                                        if subtract { self.sel_set.remove(i); } else { self.sel_set.insert(*i); }
-                                        if first.is_none() { first = Some(*i); }
-                                    }
-                                }
-                                if !subtract { self.selected = first; }
-                                self.band_start = None;
-                            }
-                        }
-                    }
                     let dir_slots = self.dirs.len() + if self.root.parent().is_some() { 1 } else { 0 };
                     for (i, t) in self.thumbs.iter().enumerate() {
                         let slot_i = i + dir_slots;
@@ -3670,15 +3740,16 @@ impl eframe::App for App {
                             let kb = if t.bytes >= 1024 { t.bytes / 1024 } else { 1 };
                             let cp = Self::caption_px(cell);
                             let step = (cp * 1.25).max(11.0);
+                            let base = rect.bottom() - cp * 0.75;
                             clipped.text(
-                                egui::pos2(rect.center().x, rect.bottom() - step * 2.0 - 4.0),
+                                egui::pos2(rect.center().x, base - step * 2.0),
                                 egui::Align2::CENTER_CENTER,
                                 format!("{} KB", kb),
                                 egui::FontId::proportional(Self::caption_px(cell)),
                                 c_size,
                             );
                             clipped.text(
-                                egui::pos2(rect.center().x, rect.bottom() - step - 3.0),
+                                egui::pos2(rect.center().x, base - step),
                                 egui::Align2::CENTER_CENTER,
                                 format!("{}x{}", t.dims.0, t.dims.1),
                                 egui::FontId::proportional((Self::caption_px(cell) - 1.0).max(8.5)),
@@ -3690,7 +3761,7 @@ impl eframe::App for App {
                                 nm = nm.chars().take(max_chars.saturating_sub(2)).collect::<String>() + "..";
                             }
                             clipped.text(
-                                egui::pos2(rect.center().x, rect.bottom() - 3.0),
+                                egui::pos2(rect.center().x, base),
                                 egui::Align2::CENTER_CENTER,
                                 nm,
                                 egui::FontId::proportional((Self::caption_px(cell) - 1.5).max(8.0)),
@@ -3699,6 +3770,10 @@ impl eframe::App for App {
                         }
                         let is_sel = self.sel_set.contains(&i)
                             || (self.sel_set.is_empty() && self.selected == Some(i));
+                        if is_sel && self.scroll_to_sel {
+                            ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                            self.scroll_to_sel = false;
+                        }
                         if is_sel {
                             ui.painter().rect_stroke(rect, 3.0, egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(90, 150, 240)));
                         }
@@ -3726,8 +3801,9 @@ impl eframe::App for App {
                             self.selected = Some(i);
                         }
                         if resp.double_clicked() {
-                            // "no extra clicks": double-click lands in full screen, the way
-                            // the original did - F11 is an alternative, not a requirement
+                            // opening one image is not a selection: full screen must still
+                            // walk the whole folder (Detlef)
+                            self.sel_set.clear();
                             self.selected = Some(i);
                             self.view_mode = true;
                             self.full_screen = true;
@@ -3766,6 +3842,46 @@ impl eframe::App for App {
                         resp.on_hover_text(t.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
                     }
                 });
+                // empty space below the tiles: a click clears, a drag draws a box, the
+                // right button offers the folder actions
+                let rest = ui.available_size_before_wrap();
+                if rest.x > 8.0 {
+                    let (_, resp) = ui.allocate_exact_size(
+                        egui::vec2(rest.x.max(20.0), rest.y.max(24.0)), egui::Sense::click_and_drag());
+                    if resp.clicked() && self.empty_click_clears {
+                        self.sel_set.clear();
+                        self.selected = None;
+                    }
+                    if resp.drag_started() {
+                        self.band_start = ui.input(|i| i.pointer.interact_pos());
+                    }
+                    resp.context_menu(|ui| {
+                        if ui.button("New Folder").clicked() { empty_act = Some(Act::NewFolder); ui.close_menu(); }
+                        if ui.button("Select all files").clicked() { empty_act = Some(Act::SelectAll); ui.close_menu(); }
+                        if ui.button("Refresh").clicked() { empty_act = Some(Act::Refresh); ui.close_menu(); }
+                    });
+                }
+                // the band is resolved here, where every tile rectangle is known
+                if let Some(start) = self.band_start {
+                    if let Some(cur) = ui.input(|i| i.pointer.interact_pos()) {
+                        let band = egui::Rect::from_two_pos(start, cur);
+                        ui.painter().rect_filled(band, 0.0, egui::Color32::from_rgba_unmultiplied(90, 150, 255, 70));
+                        ui.painter().rect_stroke(band, 0.0, egui::Stroke::new(1.5, egui::Color32::from_rgb(120, 180, 255)));
+                        if !ui.input(|i| i.pointer.primary_down()) {
+                            let subtract = ui.input(|i| i.modifiers.command);
+                            if !subtract { self.sel_set.clear(); }
+                            let mut first = None;
+                            for (i, r) in &self.tile_rects {
+                                if r.intersects(band) {
+                                    if subtract { self.sel_set.remove(i); } else { self.sel_set.insert(*i); }
+                                    if first.is_none() { first = Some(*i); }
+                                }
+                            }
+                            if !subtract { self.selected = first; }
+                            self.band_start = None;
+                        }
+                    }
+                }
             });
         });
         if let Some(i) = open_fs {
@@ -3884,7 +4000,39 @@ fn fmt_time(secs: u64) -> String {
     format!("{:04}-{:02}-{:02} {:02}:{:02}", y, m, d, hh, mm)
 }
 
+fn install_crash_log() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(dir) = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from) {
+            let dir = dir.join("det_view");
+            let _ = std::fs::create_dir_all(&dir);
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true)
+                .open(dir.join("crash.log"))
+            {
+                use std::io::Write;
+                let _ = writeln!(f, "--- {} ---", chrono_like_now());
+                let _ = writeln!(f, "{}", info);
+                if let Some(loc) = info.location() {
+                    let _ = writeln!(f, "  at {}:{}", loc.file(), loc.line());
+                }
+                let bt = std::backtrace::Backtrace::force_capture();
+                let _ = writeln!(f, "{}", bt);
+            }
+        }
+        previous(info);
+    }));
+}
+
+fn chrono_like_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    fmt_time(secs)
+}
+
 fn main() -> eframe::Result<()> {
+    install_crash_log();
     let mut vb = egui::ViewportBuilder::default()
         .with_inner_size([1280.0, 860.0])
         .with_transparent(false); // never ask for a translucent surface
