@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.0.17 - 2026-12-05
+
+### Fixed
+- **Transform / rotate / mirror crashed the program.** Not a file problem at all: the frame
+  draws the grid first and runs the dialogs afterwards, so applying a transform destroyed
+  thumbnail and preview textures that the frame had *already painted*. wgpu then rejected the
+  frame with "Texture ... has been destroyed". Everything that frees textures (rescan,
+  cache clear, preview reset) now happens at the start of the next frame, before a single
+  widget is drawn. This affected both JPEG paths and every transform, which is exactly what
+  Detlef saw - the rotation was written, then the window closed.
+- **The crash log was written to only one profile folder.** It now goes to both
+  `%APPDATA%\det_view\crash.log` and `%LOCALAPPDATA%\det_view\crash.log`, because settings
+  live in the first and the cache in the second.
+
+### Added
+- `DET_VIEW_SELFTEST_PANIC=1` writes a deliberate crash entry, so the log can be proven to
+  work without waiting for a real failure.
+
 ## 1.0.16 - 2026-12-04
 
 ### Fixed

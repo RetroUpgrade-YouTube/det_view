@@ -135,6 +135,7 @@ struct App {
     show_keys: bool,
     props_path: Option<PathBuf>,
     dlg_root: Option<PathBuf>,
+    pending_rescan: bool,
     dlg_buf: String,
     dlg_buf_focus: bool,
     dlg_for: Option<PathBuf>,
@@ -283,6 +284,7 @@ impl App {
             show_keys: false,
             props_path: None,
             dlg_root: None,
+            pending_rescan: false,
             dlg_buf: String::new(),
             dlg_buf_focus: false,
             dlg_for: None,
@@ -841,15 +843,15 @@ impl App {
                 Err(e) => { failed += 1; last_err = e; }
             }
         }
+        self.preview_tex = None;
         self.preview_for = None;
         self.lv_dirty = true;
+        self.pending_rescan = true;
         self.status = if failed == 0 {
             format!("{} {} image(s)", if vertical { "flipped" } else { "mirrored" }, done)
         } else {
             format!("{} done, {} failed: {}", done, failed, last_err)
         };
-        let root = self.root.clone();
-        self.scan(root);
     }
 
     fn do_levels_apply(&mut self) {
@@ -1486,15 +1488,15 @@ impl App {
             if good { ok += 1; } else { failed += 1; }
             self.preview_cache.remove(path);
         }
+        self.preview_tex = None;
         self.preview_for = None;
         self.lv_dirty = true;
+        self.pending_rescan = true;
         self.status = if failed == 0 {
             format!("transformed {} image(s)", ok)
         } else {
             format!("{} done, {} failed: {}", ok, failed, last)
         };
-        let root = self.root.clone();
-        self.scan(root);
     }
 
     fn rotate_selected(&mut self) {
@@ -1518,14 +1520,13 @@ impl App {
                 }
             }
         }
-        self.preview_cache.clear();
+        self.preview_tex = None;
         self.preview_for = None;
+        self.pending_rescan = true;
         self.status = match err {
             Some(e) => format!("rotated {}/{} - {}", ok, paths.len(), e),
             None => format!("rotated {} file(s)", ok),
         };
-        let root = self.root.clone();
-        self.scan(root);
     }
 }
 
@@ -2692,6 +2693,18 @@ impl eframe::App for App {
         // only a text field we own should swallow shortcuts; a focused scroll area or
         // button must not (it made the arrow keys and CTRL+C dead - Detlef)
         let typing = self.path_focus || self.dlg.is_some();
+        // Textures must never be dropped after the frame has drawn them: applying a
+        // transform used to clear the thumbnail cache *after* the grid had painted,
+        // and wgpu rejected the frame ("Texture ... has been destroyed"). Any work that
+        // frees textures now happens here, before a single widget is drawn.
+        if self.pending_rescan {
+            self.pending_rescan = false;
+            self.preview_tex = None;
+            self.preview_for = None;
+            self.preview_cache.clear();
+            let root = self.root.clone();
+            self.scan(root);
+        }
         // dark/light/auto - egui's own built-in themes; auto follows the system theme (toggle ours)
         if self.was_list != self.view_list {
             // switching views keeps the selection in sight (Detlef)
@@ -4003,21 +4016,22 @@ fn fmt_time(secs: u64) -> String {
 fn install_crash_log() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        if let Some(dir) = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from) {
-            let dir = dir.join("det_view");
+        // write to both profile folders: settings live in APPDATA, the thumbnail cache
+        // in LOCALAPPDATA, and people look in whichever they remember (Detlef checked
+        // the wrong one, so the log existed but was never found)
+        for var in ["APPDATA", "LOCALAPPDATA"] {
+            let Some(base) = std::env::var_os(var).map(std::path::PathBuf::from) else { continue };
+            let dir = base.join("det_view");
             let _ = std::fs::create_dir_all(&dir);
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true)
-                .open(dir.join("crash.log"))
-            {
-                use std::io::Write;
-                let _ = writeln!(f, "--- {} ---", chrono_like_now());
-                let _ = writeln!(f, "{}", info);
-                if let Some(loc) = info.location() {
-                    let _ = writeln!(f, "  at {}:{}", loc.file(), loc.line());
-                }
-                let bt = std::backtrace::Backtrace::force_capture();
-                let _ = writeln!(f, "{}", bt);
+            let path = dir.join("crash.log");
+            let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) else { continue };
+            use std::io::Write;
+            let _ = writeln!(f, "--- {} ---", chrono_like_now());
+            let _ = writeln!(f, "{}", info);
+            if let Some(loc) = info.location() {
+                let _ = writeln!(f, "  at {}:{}", loc.file(), loc.line());
             }
+            let _ = writeln!(f, "{}", std::backtrace::Backtrace::force_capture());
         }
         previous(info);
     }));
@@ -4033,6 +4047,10 @@ fn chrono_like_now() -> String {
 
 fn main() -> eframe::Result<()> {
     install_crash_log();
+    // support switch: DET_VIEW_SELFTEST_PANIC=1 proves the crash log works
+    if std::env::var("DET_VIEW_SELFTEST_PANIC").map(|v| v == "1").unwrap_or(false) {
+        panic!("selftest: crash log check");
+    }
     let mut vb = egui::ViewportBuilder::default()
         .with_inner_size([1280.0, 860.0])
         .with_transparent(false); // never ask for a translucent surface
