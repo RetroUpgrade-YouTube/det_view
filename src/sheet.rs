@@ -68,7 +68,10 @@ pub fn render_named(cells: &[(ImageBuffer<Rgb<u8>, Vec<u8>>, u32, u32)], labels:
     let mut sheet: RgbImage = ImageBuffer::from_fn(sw, sh, |_, _| Rgb([255, 255, 255])); // white fill, documented above
     // a label band is reserved INSIDE the cell so text never lands on the picture,
     // and the image is centred in what is left, with a small margin (Detlef)
-    let band = if opts.labels { bitmap_font::H as u32 + 3 } else { 0 };
+    // the font is 8 px: scale it with the cell so the sheet is readable, not just
+    // evenly spaced (Detlef: "everything is merged into each other")
+    let text_scale = (cell / 140).clamp(1, 4);
+    let band = if opts.labels { bitmap_font::H as u32 * text_scale + 4 } else { 0 };
     let margin = 3u32;
     for ((img, _, _), (x, y, _fw, _fh)) in cells.iter().zip(rects.iter()) {
         // the cell, not the fitted rect, is what we lay out inside
@@ -99,14 +102,28 @@ pub fn render_named(cells: &[(ImageBuffer<Rgb<u8>, Vec<u8>>, u32, u32)], labels:
             if name.is_empty() { continue; }
             // the band reserved above: bottom strip of the cell
             let band_y = cy0 + cell.saturating_sub(band);
-            let (tw, _) = bitmap_font::text_size(name);
+            // clip the caption to its own cell, otherwise long names run into the
+            // neighbouring cells and merge into one unreadable line (Detlef)
+            let max_w = cell.saturating_sub(margin * 2).max(8);
+            let mut label: String = name.chars().take(max_w as usize / (bitmap_font::W + 1) as usize).collect();
+            let mut clipped = label.chars().count() < name.chars().count() && !name.is_empty();
+            while bitmap_font::text_size_scaled(&label, text_scale).0 > max_w && !label.is_empty() {
+                label.pop();
+                clipped = true;
+            }
+            if clipped && label.chars().count() > 2 {
+                label.truncate(label.len().saturating_sub(1));
+                label.push_str("..");
+            }
+            let (tw, _) = bitmap_font::text_size_scaled(&label, text_scale);
             let x0 = match opts.align {
                 Align::Left => cx0 + margin,
                 Align::Center => cx0 + (cell.saturating_sub(tw)) / 2,
                 Align::Right => cx0 + cell.saturating_sub(tw).saturating_sub(margin),
             };
             let max_x = sheet.width().saturating_sub(tw);
-            bitmap_font::draw_text(&mut sheet, name, x0.min(max_x), band_y.min(sh.saturating_sub(bitmap_font::H)));
+            let max_y = sh.saturating_sub(bitmap_font::H * text_scale);
+            bitmap_font::draw_text_scaled(&mut sheet, &label, x0.min(max_x), band_y.min(max_y), text_scale);
         }
     }
     if let Some(h) = &opts.header { draw_line(&mut sheet, h, opts.align); }

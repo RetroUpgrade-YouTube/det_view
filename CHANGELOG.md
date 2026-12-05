@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.0.19 - 2026-12-05
+
+### Fixed
+- **Details view: UP/DOWN now walk the rows as they are displayed.** Navigation used the
+  internal index order, which is the file order, not the sorted order the list shows - so the
+  cursor moved to a row that was somewhere else entirely. SHIFT/CTRL ranges follow the same
+  visual order now.
+- **Contact sheet captions no longer merge.** Each caption is clipped to its own cell (with
+  ".."), and the 8-pixel bitmap font is scaled with the cell size so the text is readable
+  instead of a smear.
+- **A large folder fills the viewport first.** Decode jobs are ordered by distance from the
+  current image instead of folder order, so scrolling into 600 raws no longer shows a screen
+  of empty tiles while the far end decodes.
+- **Lightbox refusals are a dialog**, not a line in the info strip: an existing name, an empty
+  name or duplicates now say so in a window that cannot be missed.
+
 ## 1.0.18 - 2026-12-05
 
 ### Fixed

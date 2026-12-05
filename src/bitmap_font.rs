@@ -168,3 +168,45 @@ pub fn draw_text(img: &mut image::ImageBuffer<image::Rgb<u8>, Vec<u8>>, s: &str,
     }
     ink
 }
+
+/// Size of the text at an integer scale, for sheets where 8 px is unreadable.
+pub fn text_size_scaled(s: &str, scale: u32) -> (u32, u32) {
+    let (w, h) = text_size(s);
+    (w * scale, h * scale)
+}
+
+/// Draw the bitmap font scaled up by an integer factor. Nearest-neighbour on purpose:
+/// the glyphs stay crisp instead of turning into grey mush.
+pub fn draw_text_scaled(
+    img: &mut image::ImageBuffer<image::Rgb<u8>, Vec<u8>>,
+    s: &str,
+    x: u32,
+    y: u32,
+    scale: u32,
+) {
+    let scale = scale.max(1);
+    if scale == 1 { draw_text(img, s, x, y); return; }
+    let mut cx = x;
+    for c in s.chars() {
+        if let Some(g) = glyph(c) {
+            for row in 0..8u32 {
+                let bits = g[row as usize];
+                for col in 0..8u32 {
+                    if bits & (0x80 >> col) != 0 {
+                        for sy in 0..scale {
+                            for sx in 0..scale {
+                                let (px, py) = (cx + col * scale + sx, y + row * scale + sy);
+                                if px < img.width() && py < img.height() {
+                                    img.put_pixel(px, py, image::Rgb([0, 0, 0]));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            cx += (W + 1) * scale;
+        } else {
+            cx += (W + 1) * scale;
+        }
+    }
+}

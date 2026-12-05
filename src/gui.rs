@@ -95,6 +95,7 @@ struct App {
     dir_edit: Option<(PathBuf, String)>,
     view_list: bool,
     list_anchor: Option<usize>,
+    list_order: Vec<usize>,
     scroll_to_sel: bool,
     band_start: Option<egui::Pos2>,
     tile_rects: Vec<(usize, egui::Rect)>,
@@ -246,6 +247,7 @@ impl App {
             dir_edit: None,
             view_list: false,
             list_anchor: None,
+            list_order: Vec::new(),
             scroll_to_sel: false,
             band_start: None,
             tile_rects: Vec::new(),
@@ -521,6 +523,11 @@ impl App {
         if self.selected.is_none() && !self.thumbs.is_empty() {
             self.selected = Some(0);
         }
+        // the worker pool is finite: feed it the images nearest the current position
+        // first, so the viewport fills before the far end of a 600-image folder
+        let centre = self.selected.unwrap_or(0);
+        let mut jobs = jobs;
+        jobs.sort_by_key(|j: &Job| j.idx.abs_diff(centre));
         self.dir_sig = self.dir_sig();
         self.loading = jobs.len();
         self.misses = jobs.len() - self.hits;
@@ -800,6 +807,17 @@ impl App {
         if self.thumbs.is_empty() {
             return;
         }
+        if self.view_list && !self.list_order.is_empty() {
+            let pos = self.selected
+                .and_then(|s| self.list_order.iter().position(|i| *i == s))
+                .unwrap_or(0) as i32;
+            let next = (pos + delta).rem_euclid(self.list_order.len() as i32) as usize;
+            self.sel_set.clear();
+            self.scroll_to_sel = true;
+            self.selected = Some(self.list_order[next]);
+            self.preview_for = None;
+            return;
+        }
         if self.fs_only_sel && !self.sel_set.is_empty() {
             let sel: Vec<usize> = self.sel_set.iter().copied().collect();
             let pos = sel.iter().position(|i| Some(*i) == self.selected).unwrap_or(0) as i32;
@@ -818,6 +836,21 @@ impl App {
         self.sel_set.clear();
         self.scroll_to_sel = true;
         self.selected = Some(next as usize);
+    }
+
+    /// Select the visual span between two items (list view) or the index span (grid).
+    fn select_visual_range(&mut self, a: usize, b: usize) {
+        if self.view_list && !self.list_order.is_empty() {
+            let pa = self.list_order.iter().position(|i| *i == a).unwrap_or(0);
+            let pb = self.list_order.iter().position(|i| *i == b).unwrap_or(0);
+            let (lo, hi) = if pa <= pb { (pa, pb) } else { (pb, pa) };
+            self.sel_set.clear();
+            for k in lo..=hi { if let Some(i) = self.list_order.get(k) { self.sel_set.insert(*i); } }
+        } else {
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            self.sel_set.clear();
+            for k in lo..=hi { self.sel_set.insert(k); }
+        }
     }
 
     fn sel_indices(&self) -> Vec<usize> {
@@ -1144,6 +1177,8 @@ impl App {
         let mut ctx_menu_convert = false;
         let mut ctx_menu_props = false;
         let mut anchor: Option<usize> = self.list_anchor;
+        // remember the order the rows are drawn in: UP/DOWN must walk the visible list
+        self.list_order = rows.iter().map(|r| r.0).collect();
         egui::ScrollArea::vertical()
             .auto_shrink([false, false]) // bar at the pane edge, not hugging the last column
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
@@ -1620,6 +1655,7 @@ enum Dlg {
     MoveTo(String),
     Describe(String),
     ConfirmDelete,
+    Notice(String),
 }
 
 impl App {
@@ -1896,9 +1932,13 @@ impl App {
                 Dlg::MoveTo(_) => "Move To...",
                 Dlg::Describe(_) => "Describe...",
                 Dlg::ConfirmDelete => "Delete",
+                Dlg::Notice(_) => "Lightbox",
             };
             egui::Window::new(title).collapsible(false).resizable(false).open(&mut keep).show(ctx, |ui| {
                 match &d {
+                    Dlg::Notice(msg) => {
+                        ui.label(msg.clone());
+                    }
                     Dlg::ConfirmDelete => {
                         let n = self.sel_path().map(|p| p.file_name().unwrap_or_default().to_string_lossy().to_string()).unwrap_or_default();
                         ui.label(format!("Delete {} permanently?", n));
@@ -1999,6 +2039,7 @@ impl App {
                             }
                         }
                     }
+                    Dlg::Notice(_) => {}
                     Dlg::RenameSeries | Dlg::SheetOptions => {}
                     Dlg::Describe(_) => {
                         if let Some(src) = self.sel_path() {
@@ -3021,11 +3062,14 @@ impl eframe::App for App {
                         && !plan_rows.iter().any(|(f, _)| f == to)
                 }).map(|(_, to)| to.clone()).collect();
                 if !clobber.is_empty() {
-                    self.status = format!("lightbox refused: {} name(s) already exist, e.g. {} - nothing was renamed",
-                        clobber.len(), clobber[0]);
+                    self.dlg = Some(Dlg::Notice(format!(
+                        "Nothing was renamed: {} of the generated names already exist, for example \"{}\".",
+                        clobber.len(), clobber[0])));
                 } else if !empties.is_empty() || !dups.is_empty() {
                     // refusals mirror the plugin's own strings (empty names / duplicate filenames)
-                    self.status = format!("lightbox refused: {} empty, {} duplicate(s)", empties.len(), dups.len());
+                    self.dlg = Some(Dlg::Notice(format!(
+                        "Nothing was renamed: {} generated name(s) are empty and {} are duplicates.",
+                        empties.len(), dups.len())));
                 } else {
                     let mut done = 0usize;
                     for (from, to) in &plan_rows {
@@ -3060,10 +3104,8 @@ impl eframe::App for App {
             self.step(1);
             if shift {
                 if let (Some(a), Some(b)) = (from, self.selected) {
-                    // keep the anchor fixed and rebuild the range, so holding SHIFT
-                    // grows the selection instead of dragging two images (Detlef)
-                    self.sel_set.clear();
-                    for k in a.min(b)..=a.max(b) { self.sel_set.insert(k); }
+                    // keep the anchor fixed and rebuild the range in VISUAL order
+                    self.select_visual_range(a, b);
                     self.sel_anchor = Some(a);
                 }
             } else {
@@ -3077,8 +3119,7 @@ impl eframe::App for App {
             self.step(-1);
             if shift {
                 if let (Some(a), Some(b)) = (from, self.selected) {
-                    self.sel_set.clear();
-                    for k in a.min(b)..=a.max(b) { self.sel_set.insert(k); }
+                    self.select_visual_range(a, b);
                     self.sel_anchor = Some(a);
                 }
             } else {
