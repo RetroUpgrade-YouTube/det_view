@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.0.18 - 2026-12-05
+
+### Fixed
+- **Lightbox crashed after renaming** with the same "Texture ... has been destroyed" error as
+  Transform. The cause was structural: a folder reload frees every thumbnail texture, and it
+  was running *after* the frame had already painted them. `scan()` now only queues the work;
+  the real load happens at the start of the next frame, before anything is drawn. That covers
+  Lightbox, Transform, rotate, mirror and every folder change in one place.
+- **Folder rows in both panes** are left-bound now, with no border, and the whole line plus
+  the icon is clickable - they were centring themselves inside a sized button.
+- **Clicking empty space clears the selection** over the whole pane instead of a strip at the
+  bottom, and a drag started on empty space begins the selection box.
+- **DEL deletes the selection** (SHIFT+DEL deletes without asking), as in Explorer.
+- **The address box behaves like Explorer's**: focusing it selects nothing but clears the
+  field, so a pasted path replaces the current one without extra clicks; leaving it empty
+  restores the path.
+
 ## 1.0.17 - 2026-12-05
 
 ### Fixed

@@ -102,6 +102,7 @@ struct App {
     fs_only_sel: bool,
     path_edit: String,
     path_focus: bool,
+    path_prev: String,
     sel_anchor: Option<usize>,
     focus_path: bool,
     was_list: bool,
@@ -136,6 +137,7 @@ struct App {
     props_path: Option<PathBuf>,
     dlg_root: Option<PathBuf>,
     pending_rescan: bool,
+    pending_scan: Option<PathBuf>,
     dlg_buf: String,
     dlg_buf_focus: bool,
     dlg_for: Option<PathBuf>,
@@ -251,6 +253,7 @@ impl App {
             fs_only_sel: true,
             path_edit: String::new(),
             path_focus: false,
+            path_prev: String::new(),
             sel_anchor: None,
             focus_path: false,
             was_list: false,
@@ -285,6 +288,7 @@ impl App {
             props_path: None,
             dlg_root: None,
             pending_rescan: false,
+            pending_scan: None,
             dlg_buf: String::new(),
             dlg_buf_focus: false,
             dlg_for: None,
@@ -407,7 +411,7 @@ impl App {
         }
         app.lv_pending = app.lv != levels::Params::default();
 
-        app.scan(root);
+        app.scan_now(root);
         if let Some(f) = open_file {
             if let Some(idx) = app.thumbs.iter().position(|t| t.path == f) {
                 app.selected = Some(idx);
@@ -438,7 +442,14 @@ impl App {
         (count, newest)
     }
 
+    /// Request a folder load. The work happens at the start of the next frame: doing it
+    /// inline freed textures the current frame had already painted, which wgpu rejects
+    /// ("Texture ... has been destroyed") - the transform and lightbox crashes.
     fn scan(&mut self, root: PathBuf) {
+        self.pending_scan = Some(root);
+    }
+
+    fn scan_now(&mut self, root: PathBuf) {
         // selection survives refreshes - remembered by path and restored after rebuild (ours)
         let keep = self.selected.and_then(|i| self.thumbs.get(i)).map(|t| t.path.clone());
         self.root = root.clone();
@@ -1151,12 +1162,8 @@ impl App {
                     }
                     for d in &self.dirs {
                         let name = d.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                        let resp = ui.horizontal(|ui| {
-                            let ir = Self::draw_icon_resp(ui, 0);
-                            let w = (ui.available_width() - 8.0).max(60.0);
-                            let r = ui.add_sized([w, 18.0], egui::SelectableLabel::new(false, name.clone()));
-                            if ir.clicked() { r.clone() } else { r }
-                        }).inner;
+                        let w = 230.0_f32;
+                        let resp = Self::pane_row(ui, 0, &name, w, self.dark_ui);
                         if resp.clicked() { goto = Some(d.clone()); }
                         if resp.double_clicked() { goto = Some(d.clone()); }
                         for col in 1..12 { if cols[col] { ui.label(""); } }
@@ -1264,6 +1271,33 @@ impl App {
 
     /// A small drawn icon: a folder or a drive. Text glyphs are unreliable across
     /// fonts, so these are painted shapes.
+    /// A folder/drive row the way Explorer draws it: icon at the left, name left-bound
+    /// right after it, no frame, and the whole line is clickable (important for short
+    /// names - Detlef).
+    fn pane_row(ui: &mut egui::Ui, kind: u8, label: &str, width: f32, dark: bool) -> egui::Response {
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 18.0), egui::Sense::click());
+        if resp.hovered() {
+            ui.painter().rect_filled(rect, 2.0,
+                if dark { egui::Color32::from_gray(58) } else { egui::Color32::from_gray(226) });
+        }
+        let c = if kind == 0 { egui::Color32::from_rgb(214, 178, 92) } else { egui::Color32::from_rgb(150, 170, 200) };
+        let icon = egui::Rect::from_min_size(rect.min + egui::vec2(2.0, 2.0), egui::vec2(14.0, 14.0));
+        if kind == 0 {
+            ui.painter().rect_filled(
+                egui::Rect::from_min_max(icon.min + egui::vec2(0.0, 4.0), icon.max), 2.0, c);
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(icon.min + egui::vec2(1.0, 2.0), egui::vec2(6.0, 3.0)), 1.0, c);
+        } else {
+            ui.painter().rect_filled(
+                egui::Rect::from_min_max(icon.min + egui::vec2(0.0, 3.0), icon.max - egui::vec2(0.0, 2.0)), 2.0, c);
+        }
+        let text_col = if dark { egui::Color32::from_gray(225) } else { egui::Color32::from_gray(30) };
+        let clip = ui.painter().with_clip_rect(rect);
+        clip.text(egui::pos2(icon.max.x + 6.0, rect.center().y), egui::Align2::LEFT_CENTER,
+            label, egui::FontId::proportional(13.0), text_col);
+        resp
+    }
+
     fn draw_icon_resp(ui: &mut egui::Ui, kind: u8) -> egui::Response {
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::click());
         let c = if kind == 0 { egui::Color32::from_rgb(214, 178, 92) } else { egui::Color32::from_rgb(150, 170, 200) };
@@ -2697,6 +2731,13 @@ impl eframe::App for App {
         // transform used to clear the thumbnail cache *after* the grid had painted,
         // and wgpu rejected the frame ("Texture ... has been destroyed"). Any work that
         // frees textures now happens here, before a single widget is drawn.
+        if let Some(target) = self.pending_scan.take() {
+            self.pending_rescan = false;
+            self.preview_tex = None;
+            self.preview_for = None;
+            self.preview_cache.clear();
+            self.scan_now(target);
+        }
         if self.pending_rescan {
             self.pending_rescan = false;
             self.preview_tex = None;
@@ -3073,6 +3114,19 @@ impl eframe::App for App {
                 self.full_screen = true;
             }
         }
+        if !typing && ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
+            // Explorer: DEL asks (our delete is already permanent), SHIFT+DEL just does it
+            if ctx.input(|i| i.modifiers.shift) {
+                let paths = self.sel_paths();
+                let mut done = 0usize;
+                for p in &paths { if std::fs::remove_file(p).is_ok() { done += 1; } }
+                self.status = format!("deleted {} file(s)", done);
+                let root = self.root.clone();
+                self.scan(root);
+            } else if self.sel_path().is_some() {
+                self.dlg = Some(Dlg::ConfirmDelete);
+            }
+        }
         if ctx.input(|i| i.key_pressed(egui::Key::F5)) {
             let root = self.root.clone();
             self.scan(root);
@@ -3307,6 +3361,14 @@ impl eframe::App for App {
                 let resp = ui.add(egui::TextEdit::singleline(&mut self.path_edit)
                     .desired_width(300.0).hint_text("type a folder and press RETURN"));
                 self.path_focus = resp.has_focus();
+                if resp.gained_focus() {
+                    // Explorer's address bar behaves like this: click, paste, RETURN
+                    self.path_prev = self.path_edit.clone();
+                    self.path_edit.clear();
+                }
+                if resp.lost_focus() && self.path_edit.trim().is_empty() {
+                    self.path_edit = self.path_prev.clone();
+                }
                 if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     let target = std::path::PathBuf::from(self.path_edit.trim());
                     if target.is_dir() {
@@ -3451,17 +3513,8 @@ impl eframe::App for App {
                             continue;
                         }
                     }
-                    let resp = ui.horizontal(|ui| {
-                        let ir = Self::draw_icon_resp(ui, 0);
-                        let w = (ui.available_width() - 6.0).max(40.0);
-                        // left-bound text: a sized SelectableLabel centres itself
-                        let r = ui.add_sized([w, 18.0],
-                            egui::Button::new(egui::RichText::new(name.clone()).monospace())
-                                .frame(false)
-                                .fill(egui::Color32::TRANSPARENT)
-                                .wrap_mode(egui::TextWrapMode::Truncate));
-                        if ir.clicked() { r.clone() } else { r }
-                    }).inner;
+                    let w = (ui.available_width() - 4.0).max(40.0);
+                    let resp = Self::pane_row(ui, 0, &name, w, self.dark_ui);
                     if resp.clicked() {
                         goto = Some(d.clone());
                     }
@@ -3647,6 +3700,8 @@ impl eframe::App for App {
             let cp = Self::caption_px(cell);
             let tile_h = if self.show_labels { cell + cp * 3.4 + 10.0 } else { cell };
             self.tile_rects.clear();
+            let pane_rect = ui.available_rect_before_wrap();
+            let bg_resp = ui.interact(pane_rect, egui::Id::new("pane_bg"), egui::Sense::click_and_drag());
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false]) // fill the panel, so the bar is at the edge
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
@@ -3855,25 +3910,22 @@ impl eframe::App for App {
                         resp.on_hover_text(t.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
                     }
                 });
-                // empty space below the tiles: a click clears, a drag draws a box, the
-                // right button offers the folder actions
+                // the pane background handles clicks and drags that did not land on a tile
                 let rest = ui.available_size_before_wrap();
-                if rest.x > 8.0 {
-                    let (_, resp) = ui.allocate_exact_size(
-                        egui::vec2(rest.x.max(20.0), rest.y.max(24.0)), egui::Sense::click_and_drag());
-                    if resp.clicked() && self.empty_click_clears {
-                        self.sel_set.clear();
-                        self.selected = None;
-                    }
-                    if resp.drag_started() {
-                        self.band_start = ui.input(|i| i.pointer.interact_pos());
-                    }
-                    resp.context_menu(|ui| {
-                        if ui.button("New Folder").clicked() { empty_act = Some(Act::NewFolder); ui.close_menu(); }
-                        if ui.button("Select all files").clicked() { empty_act = Some(Act::SelectAll); ui.close_menu(); }
-                        if ui.button("Refresh").clicked() { empty_act = Some(Act::Refresh); ui.close_menu(); }
-                    });
+                let _ = rest;
+                if bg_resp.clicked() && self.empty_click_clears {
+                    // Explorer: clicking empty space leaves nothing selected
+                    self.sel_set.clear();
+                    self.selected = None;
                 }
+                if bg_resp.drag_started() {
+                    self.band_start = ui.input(|i| i.pointer.interact_pos());
+                }
+                bg_resp.context_menu(|ui| {
+                    if ui.button("New Folder").clicked() { empty_act = Some(Act::NewFolder); ui.close_menu(); }
+                    if ui.button("Select all files").clicked() { empty_act = Some(Act::SelectAll); ui.close_menu(); }
+                    if ui.button("Refresh").clicked() { empty_act = Some(Act::Refresh); ui.close_menu(); }
+                });
                 // the band is resolved here, where every tile rectangle is known
                 if let Some(start) = self.band_start {
                     if let Some(cur) = ui.input(|i| i.pointer.interact_pos()) {
