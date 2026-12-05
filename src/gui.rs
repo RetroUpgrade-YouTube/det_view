@@ -96,6 +96,8 @@ struct App {
     view_list: bool,
     list_anchor: Option<usize>,
     list_order: Vec<usize>,
+    inline_edit: Option<(usize, String)>,
+    inline_focus: bool,
     scroll_to_sel: bool,
     band_start: Option<egui::Pos2>,
     tile_rects: Vec<(usize, egui::Rect)>,
@@ -248,6 +250,8 @@ impl App {
             view_list: false,
             list_anchor: None,
             list_order: Vec::new(),
+            inline_edit: None,
+            inline_focus: false,
             scroll_to_sel: false,
             band_start: None,
             tile_rects: Vec::new(),
@@ -1179,6 +1183,10 @@ impl App {
         let mut anchor: Option<usize> = self.list_anchor;
         // remember the order the rows are drawn in: UP/DOWN must walk the visible list
         self.list_order = rows.iter().map(|r| r.0).collect();
+        self.tile_rects.clear();
+        let pane_rect = ui.available_rect_before_wrap();
+        let list_w = ui.available_width();
+        let bg = ui.interact(pane_rect, egui::Id::new("list_bg"), egui::Sense::click_and_drag());
         egui::ScrollArea::vertical()
             .auto_shrink([false, false]) // bar at the pane edge, not hugging the last column
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
@@ -1227,6 +1235,10 @@ impl App {
                             ui.scroll_to_rect(resp.rect, Some(egui::Align::Center));
                             self.scroll_to_sel = false;
                         }
+                        // a full-width hit box, so the band can find this row
+                        self.tile_rects.push((*i, egui::Rect::from_min_max(
+                            egui::pos2(resp.rect.left(), resp.rect.top() - 1.0),
+                            egui::pos2(resp.rect.left() + list_w, resp.rect.bottom() + 1.0))));
                         if resp.clicked() {
                             let mods = ui.input(|ii| ii.modifiers);
                             if mods.shift {
@@ -1289,6 +1301,34 @@ impl App {
         if let Some(a) = ctx_act_list { let c = ui.ctx().clone(); self.apply_act(a, &c); }
         if ctx_menu_convert { self.dlg = Some(Dlg::Convert); }
         if ctx_menu_props { self.props_tab = 0; self.dlg = Some(Dlg::Props); }
+        // rubber band, same behaviour as the grid (Explorer semantics)
+        if bg.clicked() && self.empty_click_clears {
+            self.sel_set.clear();
+            self.selected = None;
+        }
+        if bg.drag_started() {
+            self.band_start = ui.input(|i| i.pointer.interact_pos());
+        }
+        if let Some(start) = self.band_start {
+            if let Some(cur) = ui.input(|i| i.pointer.interact_pos()) {
+                let band = egui::Rect::from_two_pos(start, cur);
+                ui.painter().rect_filled(band, 0.0, egui::Color32::from_rgba_unmultiplied(90, 150, 255, 70));
+                ui.painter().rect_stroke(band, 0.0, egui::Stroke::new(1.5, egui::Color32::from_rgb(120, 180, 255)));
+                if !ui.input(|i| i.pointer.primary_down()) {
+                    let subtract = ui.input(|i| i.modifiers.command);
+                    if !subtract { self.sel_set.clear(); }
+                    let mut first = None;
+                    for (i, r) in &self.tile_rects {
+                        if r.intersects(band) {
+                            if subtract { self.sel_set.remove(i); } else { self.sel_set.insert(*i); }
+                            if first.is_none() { first = Some(*i); }
+                        }
+                    }
+                    if !subtract { self.selected = first; }
+                    self.band_start = None;
+                }
+            }
+        }
         if let Some(i) = open_img {
             self.selected = Some(i);
             self.view_mode = true;
@@ -1737,11 +1777,14 @@ impl App {
             Act::Rename => {
                 if self.sel_paths().len() > 1 {
                     self.dlg = Some(Dlg::RenameSeries);
-                } else if let Some(p) = self.sel_path() {
-                    let n = p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-                    self.dlg_buf = n.clone();
-                    self.dlg_for = Some(p);
-                    self.dlg = Some(Dlg::Rename(n));
+                } else if let Some(i) = self.selected {
+                    // Explorer-style: rename in place, name preselected without the extension
+                    let stem = self.thumbs.get(i)
+                        .and_then(|t| t.path.file_stem())
+                        .map(|f| f.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    self.inline_edit = Some((i, stem));
+                    self.inline_focus = true;
                 }
             }
             Act::Describe => {
@@ -3703,6 +3746,8 @@ impl eframe::App for App {
         self.show_progress_dialog(ctx);
 
         let mut ctx_act: Option<Act> = None;
+        let mut inline_commit: Option<usize> = None;
+        let mut inline_cancel = false;
         let mut open_fs: Option<usize> = None;
         // No right margin: the scroll bar then sits at the window edge like a normal
         // Windows app, instead of floating inside the panel (Detlef, wishlist).
@@ -3877,6 +3922,23 @@ impl eframe::App for App {
                                 c_name,
                             );
                         }
+                        if let Some((ei, _)) = self.inline_edit {
+                            if ei == i {
+                                let cp = Self::caption_px(cell);
+                                let band = egui::Rect::from_min_size(
+                                    egui::pos2(rect.left() + 3.0, rect.bottom() - cp * 1.6),
+                                    egui::vec2(rect.width() - 6.0, cp * 1.4));
+                                let mut buf = self.inline_edit.as_ref().map(|(_, b)| b.clone()).unwrap_or_default();
+                                let te = ui.put(band, egui::TextEdit::singleline(&mut buf)
+                                    .font(egui::FontId::proportional(cp)));
+                                if let Some((_, b)) = self.inline_edit.as_mut() { *b = buf; }
+                                if self.inline_focus { te.request_focus(); self.inline_focus = false; }
+                                if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                    inline_commit = Some(i);
+                                }
+                                if ui.input(|i| i.key_pressed(egui::Key::Escape)) { inline_cancel = true; }
+                            }
+                        }
                         let is_sel = self.sel_set.contains(&i)
                             || (self.sel_set.is_empty() && self.selected == Some(i));
                         if is_sel && self.scroll_to_sel {
@@ -3990,6 +4052,32 @@ impl eframe::App for App {
                 }
             });
         });
+        if inline_cancel { self.inline_edit = None; }
+        if let Some(i) = inline_commit {
+            if let Some((_, new_stem)) = self.inline_edit.clone() {
+                if let Some(t) = self.thumbs.get(i) {
+                    let src = t.path.clone();
+                    let ext = src.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
+                    let name = if ext.is_empty() { new_stem.clone() } else { format!("{}.{}", new_stem, ext) };
+                    let dst = src.with_file_name(&name);
+                    if new_stem.trim().is_empty() {
+                        self.status = "rename needs a name".into();
+                    } else if dst != src && dst.exists() {
+                        self.status = format!("rename refused: {} already exists", name);
+                    } else {
+                        match std::fs::rename(&src, &dst) {
+                            Ok(()) => {
+                                self.status = format!("renamed -> {}", name);
+                                let root = self.root.clone();
+                                self.scan(root);
+                            }
+                            Err(e) => self.status = format!("rename failed: {e}"),
+                        }
+                    }
+                }
+            }
+            self.inline_edit = None;
+        }
         if let Some(i) = open_fs {
             // "Open" from the context menu means full screen, not the windowed viewer
             self.selected = Some(i);

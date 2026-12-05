@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.0.20 - 2026-12-05
+
+### Added
+- **Rename happens in place.** F2 (or the right-click menu) turns the name under the thumbnail
+  into an editable field with the name preselected and the extension left alone. RETURN
+  renames, ESC cancels, an existing name is refused rather than overwritten. A multi-selection
+  still opens Rename series.
+- **Selection box in the details view**, matching the thumbnail grid: drag on empty space,
+  CTRL-drag to subtract.
+
+### Changed
+- The manual is regenerated for 1.0.20 and ships inside both packages as well as on its own.
+
 ## 1.0.19 - 2026-12-05
 
 ### Fixed
