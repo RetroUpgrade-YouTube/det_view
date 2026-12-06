@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.0.21 - 2026-12-06
+
+### Fixed
+- **Transform still crashed on Apply** - I had fixed the folder reload but left one inline
+  release of the preview texture, which the right-hand pane had already painted that frame.
+  Nothing that frees a texture runs during a frame any more; the reload clears them at the
+  start of the next one.
+- **RETURN in the rename field opened full screen** instead of committing: the shortcut guard
+  did not know about the inline editor.
+- **DEL, SHIFT+DEL, CTRL+C/V and PAGE keys were dead after clicking anything.** A second,
+  older "is the user typing" check was still in use for those handlers, and it treated any
+  focused widget as a text field. There is now one guard for the whole frame.
+- **Selection box never worked.** It depended on the scroll area passing clicks through to a
+  background widget; it is now driven from the pointer directly, so a drag on empty space
+  starts it in any direction, and a click that lands on no tile clears the selection.
+- **CTRL + arrows did nothing** in the details list; they now add the row the cursor reaches.
+
+### Changed
+- Rename refusals (empty name, existing file) appear as a dialog instead of a line in the info
+  strip, and error messages in that strip are now red and bold.
+
 ## 1.0.20 - 2026-12-05
 
 ### Added

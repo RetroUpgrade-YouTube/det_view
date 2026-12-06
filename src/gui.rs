@@ -100,6 +100,8 @@ struct App {
     inline_focus: bool,
     scroll_to_sel: bool,
     band_start: Option<egui::Pos2>,
+    press_pos: Option<egui::Pos2>,
+    press_dragged: bool,
     tile_rects: Vec<(usize, egui::Rect)>,
     sheet_for: Option<PathBuf>,
     fs_only_sel: bool,
@@ -254,6 +256,8 @@ impl App {
             inline_focus: false,
             scroll_to_sel: false,
             band_start: None,
+            press_pos: None,
+            press_dragged: false,
             tile_rects: Vec::new(),
             sheet_for: None,
             fs_only_sel: true,
@@ -891,7 +895,6 @@ impl App {
                 Err(e) => { failed += 1; last_err = e; }
             }
         }
-        self.preview_tex = None;
         self.preview_for = None;
         self.lv_dirty = true;
         self.pending_rescan = true;
@@ -1595,9 +1598,10 @@ impl App {
                 }
             }
             if good { ok += 1; } else { failed += 1; }
-            self.preview_cache.remove(path);
         }
-        self.preview_tex = None;
+        // NO texture is dropped here: the preview and thumbnails were already painted this
+        // frame, and wgpu rejects a frame that references a destroyed texture. The deferred
+        // reload clears them at the start of the next frame instead.
         self.preview_for = None;
         self.lv_dirty = true;
         self.pending_rescan = true;
@@ -1629,7 +1633,6 @@ impl App {
                 }
             }
         }
-        self.preview_tex = None;
         self.preview_for = None;
         self.pending_rescan = true;
         self.status = match err {
@@ -2808,9 +2811,6 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // true while a text field owns the keyboard: shortcuts must not fire then, or
         // typing a rename template also shuffled the images behind the dialog (Detlef)
-        // only a text field we own should swallow shortcuts; a focused scroll area or
-        // button must not (it made the arrow keys and CTRL+C dead - Detlef)
-        let typing = self.path_focus || self.dlg.is_some();
         // Textures must never be dropped after the frame has drawn them: applying a
         // transform used to clear the thumbnail cache *after* the grid had painted,
         // and wgpu rejected the frame ("Texture ... has been destroyed"). Any work that
@@ -2831,6 +2831,10 @@ impl eframe::App for App {
             self.scan(root);
         }
         // dark/light/auto - egui's own built-in themes; auto follows the system theme (toggle ours)
+        // One guard for every shortcut in the frame. It must be OUR text fields, not
+        // "some widget has focus": clicking a tile used to set focus and silence DEL,
+        // the clipboard keys and the arrows.
+        let typing = self.path_focus || self.dlg.is_some() || self.inline_edit.is_some();
         if self.was_list != self.view_list {
             // switching views keeps the selection in sight (Detlef)
             self.was_list = self.view_list;
@@ -3151,6 +3155,9 @@ impl eframe::App for App {
                     self.select_visual_range(a, b);
                     self.sel_anchor = Some(a);
                 }
+            } else if ctx.input(|i| i.modifiers.command) {
+                // CTRL: keep what was selected and add the item the cursor lands on
+                if let Some(b) = self.selected { self.sel_set.insert(b); }
             } else {
                 self.sel_anchor = self.selected;
             }
@@ -3185,9 +3192,8 @@ impl eframe::App for App {
                 self.full_screen = false;
             }
         }
-        // a text field owns RETURN while it is focused, otherwise editing the folder
-        // path opened the current image instead of navigating (Detlef)
-        let typing = ctx.memory(|m| m.focused().is_some());
+        // One guard for the whole frame. It must be OUR text fields, not "some widget has
+        // focus": clicking a tile used to set focus and silence DEL and the clipboard keys.
         if ctx.input(|i| i.key_pressed(egui::Key::Enter)) && !typing {
             if self.full_screen {
                 // RETURN leaves full screen and returns to the grid (Detlef)
@@ -3265,14 +3271,11 @@ impl eframe::App for App {
             }
         }
         // ---- 4: PAGE UP / PAGE DOWN walk the folder, the ACDSee legacy keys ----
-        let typing_now = ctx.memory(|m| m.focused().is_some());
-        if typing_now {
-            // typing in a rename template must not shuffle the images behind the dialog
-        } else if ctx.input(|i| i.key_pressed(egui::Key::PageDown)) {
+        if !typing && ctx.input(|i| i.key_pressed(egui::Key::PageDown)) {
             self.step(1);
             self.last_advance = Instant::now();
         }
-        if !typing_now && ctx.input(|i| i.key_pressed(egui::Key::PageUp)) {
+        if !typing && ctx.input(|i| i.key_pressed(egui::Key::PageUp)) {
             self.step(-1);
             self.last_advance = Instant::now();
         }
@@ -3530,7 +3533,18 @@ impl eframe::App for App {
                 }
                 if self.bg_task.is_none() && !self.status.is_empty() {
                     ui.separator();
-                    ui.label(self.status.clone());
+                    // refusals and failures are red: the info line was too easy to miss
+                    let lower = self.status.to_ascii_lowercase();
+                    let is_error = ["refused", "not a folder", "failed", "cannot", "error",
+                                    "nothing selected", "could not", "needs a name"]
+                        .iter().any(|k| lower.contains(k));
+                    let text = if is_error {
+                        egui::RichText::new(self.status.clone()).strong()
+                            .color(egui::Color32::from_rgb(235, 105, 85))
+                    } else {
+                        egui::RichText::new(self.status.clone())
+                    };
+                    ui.label(text);
                     // jump straight to what was just produced
                     if let Some(out) = self.last_out.clone() {
                         if out.exists() && ui.small_button("open").on_hover_text("show it in Explorer").clicked() {
@@ -3788,6 +3802,26 @@ impl eframe::App for App {
             self.tile_rects.clear();
             let pane_rect = ui.available_rect_before_wrap();
             let bg_resp = ui.interact(pane_rect, egui::Id::new("pane_bg"), egui::Sense::click_and_drag());
+            // Marquee and empty-click are driven from the pointer directly: relying on the
+            // scroll area to pass clicks through never worked (Detlef: "nothing happens").
+            let (pressed, down, released, pos) = ui.input(|i| (
+                i.pointer.primary_pressed(), i.pointer.primary_down(),
+                i.pointer.primary_released(), i.pointer.interact_pos()));
+            if pressed {
+                self.press_pos = pos;
+                self.press_dragged = false;
+            }
+            if down {
+                if let (Some(start), Some(cur)) = (self.press_pos, pos) {
+                    if !self.press_dragged && (cur - start).length() > 4.0 {
+                        self.press_dragged = true;
+                        self.band_start = Some(start);
+                    }
+                }
+            }
+            if released {
+                self.press_pos = None;
+            }
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false]) // fill the panel, so the bar is at the edge
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
@@ -4029,7 +4063,39 @@ impl eframe::App for App {
                     if ui.button("Select all files").clicked() { empty_act = Some(Act::SelectAll); ui.close_menu(); }
                     if ui.button("Refresh").clicked() { empty_act = Some(Act::Refresh); ui.close_menu(); }
                 });
-                // the band is resolved here, where every tile rectangle is known
+                // resolved here, where every tile rectangle is known
+                if self.press_dragged {
+                    if let Some(start) = self.band_start {
+                        if let Some(cur) = ui.input(|i| i.pointer.interact_pos()) {
+                            let band = egui::Rect::from_two_pos(start, cur);
+                            if !ui.input(|i| i.pointer.primary_down()) {
+                                let subtract = ui.input(|i| i.modifiers.command);
+                                if !subtract { self.sel_set.clear(); }
+                                let mut first = None;
+                                for (i, r) in &self.tile_rects {
+                                    if r.intersects(band) {
+                                        if subtract { self.sel_set.remove(i); } else { self.sel_set.insert(*i); }
+                                        if first.is_none() { first = Some(*i); }
+                                    }
+                                }
+                                if !subtract { self.selected = first; }
+                                self.band_start = None;
+                                self.press_dragged = false;
+                            }
+                        }
+                    }
+                } else if ui.input(|i| i.pointer.primary_released()) {
+                    // a plain click that landed on no tile clears the selection
+                    if self.empty_click_clears {
+                        let hit = ui.input(|i| i.pointer.interact_pos())
+                            .map(|p| self.tile_rects.iter().any(|(_, r)| r.contains(p)))
+                            .unwrap_or(false);
+                        if !hit {
+                            self.sel_set.clear();
+                            self.selected = None;
+                        }
+                    }
+                }
                 if let Some(start) = self.band_start {
                     if let Some(cur) = ui.input(|i| i.pointer.interact_pos()) {
                         let band = egui::Rect::from_two_pos(start, cur);
@@ -4061,9 +4127,10 @@ impl eframe::App for App {
                     let name = if ext.is_empty() { new_stem.clone() } else { format!("{}.{}", new_stem, ext) };
                     let dst = src.with_file_name(&name);
                     if new_stem.trim().is_empty() {
-                        self.status = "rename needs a name".into();
+                        self.dlg = Some(Dlg::Notice("Rename cancelled: the name was empty.".into()));
                     } else if dst != src && dst.exists() {
-                        self.status = format!("rename refused: {} already exists", name);
+                        self.dlg = Some(Dlg::Notice(format!(
+                            "Not renamed: \"{}\" already exists in this folder.", name)));
                     } else {
                         match std::fs::rename(&src, &dst) {
                             Ok(()) => {
