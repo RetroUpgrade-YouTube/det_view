@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.0.24 - 2026-12-06
+
+### Fixed
+- **DEL and CTRL+C/V are read from the frame's raw input events.** Widgets such as a text
+  field call `consume_key()`, which removes the event from the list `key_pressed()` reads -
+  so the shortcut never fired even though the key arrived. The raw list cannot be consumed.
+  This applies to DEL, SHIFT+DEL, CTRL+C, CTRL+X and CTRL+V.
+- **A failed clipboard write is now a dialog** ("another program is holding it"), not a line in
+  the info strip, so a silent failure is impossible.
+
+### Note
+- If copying still produces nothing, the right-click **Copy** item uses the same code path and
+  will show the same message: that separates "the key never arrived" from "Windows refused the
+  clipboard", which are different bugs.
+
 ## 1.0.23 - 2026-12-06
 
 ### Fixed

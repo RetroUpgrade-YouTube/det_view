@@ -813,6 +813,33 @@ impl App {
         self.lv_dirty = false;
     }
 
+    /// A key press straight from the frame's raw input. Widgets such as TextEdit call
+    /// consume_key() and remove the event from the derived list, which is why DEL and
+    /// CTRL+C died while a field had focus. The raw list cannot be consumed.
+    fn raw_key(ctx: &egui::Context, key: egui::Key, need_ctrl: bool) -> bool {
+        ctx.input(|i| i.raw.events.iter().any(|e| match e {
+            egui::Event::Key { key: k, pressed: true, modifiers, .. } => {
+                *k == key && (!need_ctrl || modifiers.command)
+            }
+            _ => false,
+        }))
+    }
+
+    /// Copy files from the clipboard into the current folder, refusing to overwrite.
+    fn paste_into_root(&mut self, files: &[std::path::PathBuf]) {
+        let (mut done, mut skipped) = (0usize, 0usize);
+        for src in files {
+            let Some(name) = src.file_name() else { skipped += 1; continue };
+            let dst = self.root.join(name);
+            if dst == *src { skipped += 1; continue; }
+            if dst.exists() { skipped += 1; continue; }
+            if std::fs::copy(src, &dst).is_ok() { done += 1 } else { skipped += 1 }
+        }
+        self.status = format!("pasted {} file(s), {} skipped", done, skipped);
+        let root = self.root.clone();
+        self.scan(root);
+    }
+
     fn step(&mut self, delta: i32) {
         if self.thumbs.is_empty() {
             return;
@@ -1739,11 +1766,13 @@ impl App {
                     self.status = "nothing selected to copy".into();
                 } else {
                     let ok = clipboard::set_files(&self.clipboard);
-                    self.status = if ok {
-                        format!("{} file(s) on the clipboard", self.clipboard.len())
+                    if ok {
+                        self.status = format!("{} file(s) on the clipboard", self.clipboard.len());
                     } else {
-                        "could not write the clipboard".to_string()
-                    };
+                        self.dlg = Some(Dlg::Notice(
+                            "Could not write the Windows clipboard. Another program is holding \
+                             it - close it and try again.".into()));
+                    }
                 }
             }
             Act::Paste => {
@@ -3206,12 +3235,13 @@ impl eframe::App for App {
                 self.full_screen = true;
             }
         }
-        let del_in_dialog = self.dlg.is_some()
-            && ctx.input(|i| i.modifiers.shift && i.key_pressed(egui::Key::Delete));
+        let del_in_dialog = self.dlg.is_some() && ctx.input(|i| i.raw.events.iter().any(|e| matches!(e,
+            egui::Event::Key { key: egui::Key::Delete, pressed: true, modifiers, .. } if modifiers.shift)));
         if del_in_dialog { self.dlg = None; }
-        if (del_in_dialog || !typing) && ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
+        if (del_in_dialog || !typing) && Self::raw_key(ctx, egui::Key::Delete, false) {
             // Explorer: DEL asks (our delete is already permanent), SHIFT+DEL just does it
-            if ctx.input(|i| i.modifiers.shift) {
+            if ctx.input(|i| i.raw.events.iter().any(|e| matches!(e,
+                egui::Event::Key { key: egui::Key::Delete, pressed: true, modifiers, .. } if modifiers.shift))) {
                 let paths = self.sel_paths();
                 let mut done = 0usize;
                 let mut err = String::new();
@@ -3244,7 +3274,7 @@ impl eframe::App for App {
         }
         // CTRL+C puts the selection on the Windows clipboard as real files, so it can be
         // pasted in Explorer; CTRL+V copies whatever Explorer has into this folder
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::C)) {
+        if Self::raw_key(ctx, egui::Key::C, true) {
             let files = self.sel_paths();
             if !files.is_empty() {
                 let ok = clipboard::set_files(&files);
@@ -3257,14 +3287,14 @@ impl eframe::App for App {
                 }
             }
         }
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::X)) {
+        if Self::raw_key(ctx, egui::Key::X, true) {
             let files = self.sel_paths();
             if !files.is_empty() {
                 clipboard::set_files(&files);
                 self.status = format!("{} file(s) cut - paste to move", files.len());
             }
         }
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::V)) {
+        if Self::raw_key(ctx, egui::Key::V, true) {
             let files = clipboard::get_files();
             if !files.is_empty() {
                 let (mut done, mut failed) = (0usize, 0usize);
