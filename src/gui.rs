@@ -3204,13 +3204,26 @@ impl eframe::App for App {
                 self.full_screen = true;
             }
         }
-        if !typing && ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
+        let del_in_dialog = self.dlg.is_some()
+            && ctx.input(|i| i.modifiers.shift && i.key_pressed(egui::Key::Delete));
+        if del_in_dialog { self.dlg = None; }
+        if (del_in_dialog || !typing) && ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
             // Explorer: DEL asks (our delete is already permanent), SHIFT+DEL just does it
             if ctx.input(|i| i.modifiers.shift) {
                 let paths = self.sel_paths();
                 let mut done = 0usize;
-                for p in &paths { if std::fs::remove_file(p).is_ok() { done += 1; } }
-                self.status = format!("deleted {} file(s)", done);
+                let mut err = String::new();
+                for p in &paths {
+                    match std::fs::remove_file(p) {
+                        Ok(()) => done += 1,
+                        Err(e) => err = format!("{}: {}", p.file_name().unwrap_or_default().to_string_lossy(), e),
+                    }
+                }
+                self.status = if err.is_empty() {
+                    format!("deleted {} file(s)", done)
+                } else {
+                    format!("deleted {}, failed - {}", done, err)
+                };
                 let root = self.root.clone();
                 self.scan(root);
             } else if self.sel_path().is_some() {
@@ -3233,11 +3246,13 @@ impl eframe::App for App {
             let files = self.sel_paths();
             if !files.is_empty() {
                 let ok = clipboard::set_files(&files);
-                self.status = if ok {
-                    format!("copied {} file(s) to the clipboard", files.len())
+                if ok {
+                    self.status = format!("copied {} file(s) to the clipboard", files.len());
                 } else {
-                    "could not write the clipboard".to_string()
-                };
+                    self.dlg = Some(Dlg::Notice(
+                        "Could not write the Windows clipboard - another program is holding it. \
+                         Try again in a moment.".into()));
+                }
             }
         }
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::X)) {
@@ -3445,8 +3460,11 @@ impl eframe::App for App {
                 ui.heading("DET_VIEW");
                 ui.separator();
                 // type a folder address: RETURN navigates, ESC leaves it alone
-                let resp = ui.add(egui::TextEdit::singleline(&mut self.path_edit)
+                let path_id = egui::Id::new("path_edit");
+                let resp = ui.add(egui::TextEdit::singleline(&mut self.path_edit).id(path_id)
                     .desired_width(300.0).hint_text("type a folder and press RETURN"));
+                // exact: only this widget owning the keyboard may swallow shortcuts.
+                // The broad check made CTRL+C/V and DEL die after touching the address bar.
                 self.path_focus = resp.has_focus();
                 if resp.gained_focus() {
                     // Explorer's address bar behaves like this: click, paste, RETURN
@@ -3810,6 +3828,9 @@ impl eframe::App for App {
             if pressed {
                 self.press_pos = pos;
                 self.press_dragged = false;
+                // a click in the folder view ends address-bar editing (Explorer does this)
+                ui.memory_mut(|m| m.surrender_focus(egui::Id::new("path_edit")));
+                self.path_focus = false;
             }
             if down {
                 if let (Some(start), Some(cur)) = (self.press_pos, pos) {

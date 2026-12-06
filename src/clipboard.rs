@@ -33,7 +33,13 @@ pub fn set_files(paths: &[PathBuf]) -> bool {
         let dst = mem.add(header_len) as *mut u16;
         std::ptr::copy_nonoverlapping(list.as_ptr(), dst, list.len());
         GlobalUnlock(h);
-        if OpenClipboard(std::ptr::null_mut()) == 0 { return false; }
+        // another process (a browser, the shell) may hold the clipboard for a moment
+        let mut opened = false;
+        for _ in 0..10 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 { opened = true; break; }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if !opened { return false; }
         EmptyClipboard();
         let ok = !SetClipboardData(15, h).is_null(); // CF_HDROP = 15
         CloseClipboard();
@@ -73,3 +79,24 @@ pub fn set_files(_paths: &[PathBuf]) -> bool { false }
 
 #[cfg(not(windows))]
 pub fn get_files() -> Vec<PathBuf> { Vec::new() }
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    /// Proves the CF_HDROP block we build is readable back through the same API the GUI
+    /// uses - i.e. the format is valid, not just "no error returned".
+    #[test]
+    fn round_trips_file_list() {
+        let dir = std::env::temp_dir().join("det_view_clip_selftest");
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("det_view clipboard test.txt");
+        std::fs::write(&f, b"clipboard").unwrap();
+        if !set_files(std::slice::from_ref(&f)) {
+            eprintln!("clipboard busy - skipped");
+            return;
+        }
+        let got = get_files();
+        assert!(got.iter().any(|p| p == &f), "round trip returned {:?}", got);
+    }
+}

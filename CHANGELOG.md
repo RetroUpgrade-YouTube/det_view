@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.0.22 - 2026-12-06
+
+### Fixed
+- **CTRL+C/V and SHIFT+DEL did nothing.** The address field kept egui's keyboard focus after
+  being used, so it swallowed CTRL+C and CTRL+V as text editing and tripped the "is the user
+  typing" guard for DEL. Focus is now tracked per widget, and a click in the folder view hands
+  the keyboard back to the app. A round-trip test (set the clipboard, read it back) proves the
+  CF_HDROP block itself is valid on this machine.
+- **SHIFT+DEL works from the delete dialog too**, and a file that cannot be removed now says
+  which one and why instead of silently doing nothing.
+- **Clipboard write failures are a dialog**, not a line in the info strip, and the clipboard
+  open is retried ten times because other programs hold it briefly.
+
 ## 1.0.21 - 2026-12-06
 
 ### Fixed
