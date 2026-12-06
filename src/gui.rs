@@ -107,6 +107,7 @@ struct App {
     fs_only_sel: bool,
     path_edit: String,
     path_focus: bool,
+    path_editing: bool,
     path_prev: String,
     sel_anchor: Option<usize>,
     focus_path: bool,
@@ -263,6 +264,7 @@ impl App {
             fs_only_sel: true,
             path_edit: String::new(),
             path_focus: false,
+            path_editing: false,
             path_prev: String::new(),
             sel_anchor: None,
             focus_path: false,
@@ -2834,7 +2836,7 @@ impl eframe::App for App {
         // One guard for every shortcut in the frame. It must be OUR text fields, not
         // "some widget has focus": clicking a tile used to set focus and silence DEL,
         // the clipboard keys and the arrows.
-        let typing = self.path_focus || self.dlg.is_some() || self.inline_edit.is_some();
+        let typing = self.path_editing || self.dlg.is_some() || self.inline_edit.is_some();
         if self.was_list != self.view_list {
             // switching views keeps the selection in sight (Detlef)
             self.was_list = self.view_list;
@@ -3455,47 +3457,59 @@ impl eframe::App for App {
             self.apply_act(a, ctx);
         }
 
+        if std::env::var("DET_VIEW_INPUT_LOG").is_ok() {
+            let keys: Vec<String> = ctx.input(|i| i.events.iter().filter_map(|e| match e {
+                egui::Event::Key { key, pressed: true, modifiers, .. } => {
+                    Some(format!("{:?}{}", key, if modifiers.command { "+ctrl" } else { "" }))
+                }
+                _ => None,
+            }).collect());
+            let focused = ctx.memory(|m| m.focused()).map(|id| format!("{:?}", id));
+            egui::Window::new("input log").anchor(egui::Align2::LEFT_TOP, egui::vec2(8.0, 60.0))
+                .collapsible(false).show(ctx, |ui| {
+                    ui.label(format!("focus: {}", focused.unwrap_or_else(|| "none".into())));
+                    ui.label(format!("typing guard: {}", self.path_editing
+                        || self.dlg.is_some() || self.inline_edit.is_some()));
+                    ui.label(format!("keys: {}", keys.join(", ")));
+                });
+        }
         egui::TopBottomPanel::top("bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("DET_VIEW");
                 ui.separator();
-                // type a folder address: RETURN navigates, ESC leaves it alone
-                let path_id = egui::Id::new("path_edit");
-                let resp = ui.add(egui::TextEdit::singleline(&mut self.path_edit).id(path_id)
-                    .desired_width(300.0).hint_text("type a folder and press RETURN"));
-                // exact: only this widget owning the keyboard may swallow shortcuts.
-                // The broad check made CTRL+C/V and DEL die after touching the address bar.
-                self.path_focus = resp.has_focus();
-                if resp.gained_focus() {
-                    // Explorer's address bar behaves like this: click, paste, RETURN
-                    self.path_prev = self.path_edit.clone();
-                    self.path_edit.clear();
-                }
-                if resp.lost_focus() && self.path_edit.trim().is_empty() {
-                    self.path_edit = self.path_prev.clone();
-                }
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    let target = std::path::PathBuf::from(self.path_edit.trim());
-                    if target.is_dir() {
-                        self.scan(target);
-                    } else {
-                        self.status = format!("not a folder: {}", self.path_edit.trim());
+                // Click-to-edit: while browsing this is a label, so no text widget can
+                // hold the keyboard and swallow DEL, CTRL+C or CTRL+V. Clicking it turns
+                // it into a field (Explorer's address bar does the same thing).
+                if !self.path_editing {
+                    let label = self.root.display().to_string();
+                    let resp = ui.add(egui::Label::new(egui::RichText::new(label).monospace())
+                        .sense(egui::Sense::click()));
+                    if resp.clicked() {
+                        self.path_editing = true;
+                        self.focus_path = true;
+                        self.path_edit = self.root.display().to_string();
                     }
-                }
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    let target = std::path::PathBuf::from(self.path_edit.trim());
-                    if target.is_dir() {
-                        self.scan(target);
-                    } else {
-                        self.status = format!("not a folder: {}", self.path_edit.trim());
+                } else {
+                    let resp = ui.add(egui::TextEdit::singleline(&mut self.path_edit)
+                        .desired_width(420.0)
+                        .hint_text("type a folder and press RETURN"));
+                    if self.focus_path { resp.request_focus(); self.focus_path = false; }
+                    if resp.lost_focus() {
+                        self.path_editing = false; // click elsewhere ends editing
                     }
-                }
-                if self.root.display().to_string() != self.path_edit && !resp.has_focus() {
-                    self.path_edit = self.root.display().to_string();
-                }
-                if self.focus_path {
-                    resp.request_focus();
-                    self.focus_path = false;
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        self.path_editing = false;
+                        self.path_edit = self.root.display().to_string();
+                    }
+                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        let target = std::path::PathBuf::from(self.path_edit.trim());
+                        if target.is_dir() {
+                            self.path_editing = false;
+                            self.scan(target);
+                        } else {
+                            self.status = format!("not a folder: {}", self.path_edit.trim());
+                        }
+                    }
                 }
                 ui.separator();
                 ui.label(format!("{} img", self.thumbs.len()));
@@ -3829,7 +3843,7 @@ impl eframe::App for App {
                 self.press_pos = pos;
                 self.press_dragged = false;
                 // a click in the folder view ends address-bar editing (Explorer does this)
-                ui.memory_mut(|m| m.surrender_focus(egui::Id::new("path_edit")));
+                self.path_editing = false;
                 self.path_focus = false;
             }
             if down {

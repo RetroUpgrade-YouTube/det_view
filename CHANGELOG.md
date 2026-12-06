@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.0.23 - 2026-12-06
+
+### Fixed
+- **SHIFT+DEL and CTRL+C/V still did nothing.** The address bar was a permanent text field,
+  so it held the keyboard: egui offered DEL and CTRL+C/V to it first, and the "typing" guard
+  blocked DEL outright. The address bar is now a **label that becomes a field only when you
+  click it**, so while browsing nothing owns the keyboard. That was the last consumer of those
+  keystrokes - F2 worked precisely because text editing does not use it.
+- Clipboard write failures and delete failures are dialogs, and a failed delete names the file
+  and the Windows error instead of staying silent.
+
+### Added
+- `DET_VIEW_INPUT_LOG=1` shows an overlay with the focused widget and the key events the app
+  actually receives, so a remaining keyboard problem can be measured instead of guessed at.
+
+### Note
+- The clipboard round-trip test added in 1.0.22 uses the real clipboard and will replace its
+  contents while the test suite runs. Sorry to anyone who pasted a stray "det_view clipboard
+  test.txt" - that was the test, not the copy feature.
+
 ## 1.0.22 - 2026-12-06
 
 ### Fixed
