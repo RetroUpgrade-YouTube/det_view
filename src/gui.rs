@@ -926,7 +926,10 @@ impl App {
                 let current = env!("CARGO_PKG_VERSION");
                 let skipped = settings::load().get("skipped_update")
                     .map(|v| v == latest.tag.as_str()).unwrap_or(false);
-                if update::is_newer(&latest.tag, current) && !skipped {
+                if update::is_newer(&latest.tag, current) && (announce || !skipped) {
+                    if skipped {
+                        self.status = format!("{} is available (previously skipped)", latest.tag);
+                    }
                     self.update_offer = Some(latest.url.clone());
                     self.dlg = Some(Dlg::UpdateOffer(latest.tag.clone(), latest.url.clone()));
                     self.status = format!("update available: {}", latest.tag);

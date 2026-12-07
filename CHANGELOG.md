@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.29 - 2026-12-07
+
+### Fixed
+- **Skipping a version silenced it even when asked for.** "Don't ask again" now applies to the
+  automatic daily offer only; Tools > Check for updates still reports it, marked as previously
+  skipped, so a version you changed your mind about is not unreachable.
+
 ## 1.0.28 - 2026-12-07
 
 ### Fixed
