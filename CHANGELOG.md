@@ -1,5 +1,40 @@
 # Changelog
 
+## 1.0.25 - 2026-12-07
+
+### Fixed
+- **Copy and paste now work.** egui translates CTRL+C / CTRL+X / CTRL+V into its own
+  `Event::Copy` / `Event::Cut` / `Event::Paste` and never delivers the keys, which is why
+  every handler so far was looking for an event that does not exist. Paste additionally never
+  fires for a clipboard holding files (egui only reports text), so CTRL+V is watched by a small
+  thread and the files are pasted through the same code as drag-and-drop. Pasted files are left
+  selected, as Explorer does.
+- **SHIFT+DEL deletes.** On Windows egui maps SHIFT+DEL to `Event::Cut`, so no Delete key ever
+  arrived. It now deletes permanently; CTRL+DEL does the same as a second binding.
+- **DEL deletes the whole selection to the Recycle Bin.** It used to delete only the first
+  image, permanently. SHIFT+DEL and CTRL+DEL bypass the bin.
+- **Dialogs are modal**: a dim layer swallows clicks, so the window behind cannot be operated.
+  RETURN presses the default button (Build / Apply / OK), ESC closes.
+- **Rename (F2)**: the extension stays visible and editable, only the name is preselected, ESC
+  cancels, picking another image closes the box, the hover tooltip no longer covers it, and the
+  editor no longer shifts the tiles - it floats above the grid instead of growing the cell.
+- **Rename in the details view** works (via the rename dialog).
+- **Rename series and the lightbox continue from the next free number** instead of colliding.
+- **The folder pane no longer keeps the previous folder's list.** An empty folder was treated
+  as a failed read, so entering a folder with no subfolders left the old list - including the
+  folder just entered - in the pane.
+- **Selection box in the details view**, driven from the pointer like the thumbnail grid.
+- **Shift + arrow keys extend the selection** from the last click (the anchor was never set).
+- **Transform keeps the selection** after applying.
+- **No selection means the whole folder** for rename (F2 opens Rename series for all images);
+  contact sheet and HTML gallery already behaved this way. DEL and Transform deliberately do
+  not: a stray keypress must not destroy a folder.
+
+### Added
+- The window title carries the version, so it is obvious which build is running.
+- `DET_VIEW_INPUT_LOG=1` writes every event and clipboard result to
+  `%APPDATA%\det_view\input.log`.
+
 ## 1.0.24 - 2026-12-06
 
 ### Fixed

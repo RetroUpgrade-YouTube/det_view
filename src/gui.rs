@@ -27,6 +27,7 @@ mod settings;
 
 #[path = "clipboard.rs"]
 mod clipboard;
+mod recycle;
 
 const THUMB_MAX: u32 = 512;
 
@@ -98,10 +99,12 @@ struct App {
     list_order: Vec<usize>,
     inline_edit: Option<(usize, String)>,
     inline_focus: bool,
+    inline_sel_len: usize,
     scroll_to_sel: bool,
     band_start: Option<egui::Pos2>,
     press_pos: Option<egui::Pos2>,
     press_dragged: bool,
+    logged_start: bool,
     tile_rects: Vec<(usize, egui::Rect)>,
     sheet_for: Option<PathBuf>,
     fs_only_sel: bool,
@@ -144,6 +147,7 @@ struct App {
     dlg_root: Option<PathBuf>,
     pending_rescan: bool,
     pending_scan: Option<PathBuf>,
+    select_after_scan: Vec<PathBuf>,
     dlg_buf: String,
     dlg_buf_focus: bool,
     dlg_for: Option<PathBuf>,
@@ -255,10 +259,12 @@ impl App {
             list_order: Vec::new(),
             inline_edit: None,
             inline_focus: false,
+            inline_sel_len: 0,
             scroll_to_sel: false,
             band_start: None,
             press_pos: None,
             press_dragged: false,
+            logged_start: false,
             tile_rects: Vec::new(),
             sheet_for: None,
             fs_only_sel: true,
@@ -301,6 +307,7 @@ impl App {
             dlg_root: None,
             pending_rescan: false,
             pending_scan: None,
+            select_after_scan: Vec::new(),
             dlg_buf: String::new(),
             dlg_buf_focus: false,
             dlg_for: None,
@@ -478,7 +485,12 @@ impl App {
 
         let skip_system = !self.show_system;
         let previous_dirs = self.dirs.clone();
-        self.dirs = std::fs::read_dir(&root)
+        // NOTE: an empty folder is a valid answer. Treating "no subfolders" as a failed
+        // read kept the PREVIOUS folder's list, so the folder you just entered stayed in
+        // the pane (Detlef's ERROR1).
+        let dir_read = std::fs::read_dir(&root);
+        let read_failed = dir_read.is_err();
+        self.dirs = dir_read
             .map(|rd| rd.filter_map(|e| e.ok())
                 .filter(|e| e.path().is_dir())
                 .filter(|e| {
@@ -492,8 +504,8 @@ impl App {
                 .map(|e| e.path())
                 .collect())
             .unwrap_or_default();
-        // a transient read failure used to leave the pane empty; keep what we had
-        if self.dirs.is_empty() {
+        // only a real read failure keeps the old list; an empty folder must show empty
+        if read_failed {
             self.dirs = previous_dirs;
         }
         // Windows ordering: case-insensitive, underscores and digits first
@@ -838,6 +850,60 @@ impl App {
         self.status = format!("pasted {} file(s), {} skipped", done, skipped);
         let root = self.root.clone();
         self.scan(root);
+        // Explorer leaves the pasted items selected; remember them for the next scan
+        self.select_after_scan = files.iter()
+            .map(|f| self.root.join(f.file_name().unwrap_or_default()))
+            .collect();
+    }
+
+    /// Append a line to %APPDATA%\det_view\input.log when DET_VIEW_INPUT_LOG is set.
+    /// Written facts beat guesses: this records what the window actually received.
+    fn input_log(msg: &str) {
+        if std::env::var_os("DET_VIEW_INPUT_LOG").is_none() { return; }
+        let Some(base) = std::env::var_os("APPDATA").map(std::path::PathBuf::from) else { return };
+        let dir = base.join("det_view");
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("input.log")) {
+            use std::io::Write;
+            let _ = writeln!(f, "{} {}", Self::stamp(), msg);
+        }
+    }
+
+    fn stamp() -> String {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        format!("[{:05}]", now % 100000)
+    }
+
+    /// True while CTRL+V is physically held. egui-winit only emits Event::Paste when the
+    /// clipboard contains text, so a clipboard full of files produced no event at all and
+    /// CTRL+V looked dead (drag-and-drop worked, which proved the copy code was fine).
+    #[cfg(windows)]
+    fn ctrl_v_held() -> bool {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_V};
+        unsafe {
+            let ctrl = (GetAsyncKeyState(VK_CONTROL as i32) as u16) & 0x8000 != 0;
+            let v = (GetAsyncKeyState(VK_V as i32) as u16) & 0x8000 != 0;
+            ctrl && v
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn ctrl_v_held() -> bool { false }
+
+
+    /// The next number not already used in this folder - so a series never collides on
+    /// the first try (Detlef: "change START AT to the next available value").
+    fn next_free_start(&self) -> u32 {
+        let mut highest = 0u32;
+        for t in &self.thumbs {
+            let name = t.path.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let digits: String = name.chars().rev().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.chars().rev().collect::<String>().parse::<u32>() {
+                highest = highest.max(n);
+            }
+        }
+        highest + 1
     }
 
     fn step(&mut self, delta: i32) {
@@ -927,6 +993,10 @@ impl App {
         self.preview_for = None;
         self.lv_dirty = true;
         self.pending_rescan = true;
+        // keep the same files selected after the reload (Detlef)
+        self.select_after_scan = self.sel_set.iter()
+            .filter_map(|i| self.thumbs.get(*i).map(|t| t.path.clone()))
+            .collect();
         self.status = if failed == 0 {
             format!("{} {} image(s)", if vertical { "flipped" } else { "mirrored" }, done)
         } else {
@@ -1247,7 +1317,7 @@ impl App {
                     for (i, name, bytes, modified, ext, dims, desc, ex) in &rows {
                         let sel = is_sel_now(*i, &self.sel_set, self.selected);
                         let resp = ui.selectable_label(sel, name.clone());
-                        if resp.hovered() {
+                        if resp.hovered() && self.inline_edit.is_none() {
                             if let Some(tex) = tex_by_row.get(*i).cloned().flatten() {
                                 if let Some(pos) = ui.ctx().pointer_hover_pos() {
                                     egui::Area::new(egui::Id::new("hover_preview"))
@@ -1273,6 +1343,7 @@ impl App {
                             egui::pos2(resp.rect.left() + list_w, resp.rect.bottom() + 1.0))));
                         if resp.clicked() {
                             let mods = ui.input(|ii| ii.modifiers);
+                            if !mods.shift && !mods.command { self.sel_anchor = Some(*i); }
                             if mods.shift {
                                 // shift extends from the anchor, as in every file list
                                 let a = anchor.unwrap_or(*i);
@@ -1334,19 +1405,26 @@ impl App {
         if ctx_menu_convert { self.dlg = Some(Dlg::Convert); }
         if ctx_menu_props { self.props_tab = 0; self.dlg = Some(Dlg::Props); }
         // rubber band, same behaviour as the grid (Explorer semantics)
-        if bg.clicked() && self.empty_click_clears {
-            self.sel_set.clear();
-            self.selected = None;
+        // marquee driven from the pointer, exactly like the thumbnail grid
+        let (pressed, release_now, cur_pos) = ui.input(|i| (
+            i.pointer.primary_pressed(), i.pointer.primary_released(), i.pointer.interact_pos()));
+        if pressed {
+            self.press_pos = cur_pos;
+            self.press_dragged = false;
         }
-        if bg.drag_started() {
-            self.band_start = ui.input(|i| i.pointer.interact_pos());
+        if let (Some(start), Some(cur)) = (self.press_pos, cur_pos) {
+            if !self.press_dragged && (cur - start).length() > 4.0 {
+                self.press_dragged = true;
+                self.band_start = Some(start);
+            }
         }
+        if release_now { self.press_pos = None; }
         if let Some(start) = self.band_start {
             if let Some(cur) = ui.input(|i| i.pointer.interact_pos()) {
                 let band = egui::Rect::from_two_pos(start, cur);
                 ui.painter().rect_filled(band, 0.0, egui::Color32::from_rgba_unmultiplied(90, 150, 255, 70));
                 ui.painter().rect_stroke(band, 0.0, egui::Stroke::new(1.5, egui::Color32::from_rgb(120, 180, 255)));
-                if !ui.input(|i| i.pointer.primary_down()) {
+                if release_now {
                     let subtract = ui.input(|i| i.modifiers.command);
                     if !subtract { self.sel_set.clear(); }
                     let mut first = None;
@@ -1358,6 +1436,7 @@ impl App {
                     }
                     if !subtract { self.selected = first; }
                     self.band_start = None;
+                    self.press_dragged = false;
                 }
             }
         }
@@ -1671,6 +1750,27 @@ impl App {
     }
 }
 
+#[cfg(windows)]
+static PASTE_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+fn paste_watcher() {
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_V};
+    std::thread::spawn(move || {
+        let mut was_down = false;
+        loop {
+            let down = unsafe {
+                ((GetAsyncKeyState(VK_CONTROL as i32) as u16) & 0x8000 != 0)
+                    && ((GetAsyncKeyState(VK_V as i32) as u16) & 0x8000 != 0)
+            };
+            if down && !was_down { PASTE_WANTED.store(true, Ordering::SeqCst); }
+            was_down = down;
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    });
+}
+
 /// One transform, on a file. JPEG rotations rewrite the orientation tag (lossless);
 /// anything else is decoded and re-encoded.
 fn apply_one_transform(path: &std::path::Path, op: u8) -> Result<(), String> {
@@ -1809,15 +1909,33 @@ impl App {
                 self.dlg = Some(Dlg::MoveTo(self.root.display().to_string()));
             }
             Act::Rename => {
-                if self.sel_paths().len() > 1 {
+                if self.sel_paths().is_empty() && !self.thumbs.is_empty() {
+                    // "no image selected" means "all images" (original behaviour)
+                    self.sel_set = (0..self.thumbs.len()).collect();
                     self.dlg = Some(Dlg::RenameSeries);
+                } else if self.sel_paths().len() > 1 {
+                    self.dlg = Some(Dlg::RenameSeries);
+                } else if self.view_list {
+                    // the list has no caption band, so rename happens in a dialog there
+                    if let Some(p) = self.sel_path() {
+                        let n = p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+                        self.dlg_buf = n.clone();
+                        self.dlg_for = Some(p);
+                        self.dlg = Some(Dlg::Rename(n));
+                    }
                 } else if let Some(i) = self.selected {
                     // Explorer-style: rename in place, name preselected without the extension
-                    let stem = self.thumbs.get(i)
-                        .and_then(|t| t.path.file_stem())
+                    let full = self.thumbs.get(i)
+                        .and_then(|t| t.path.file_name())
                         .map(|f| f.to_string_lossy().to_string())
                         .unwrap_or_default();
-                    self.inline_edit = Some((i, stem));
+                    // the extension stays visible and editable (JPEG -> JPG is legal);
+                    // only the name part is preselected
+                    self.inline_sel_len = self.thumbs.get(i)
+                        .and_then(|t| t.path.file_stem())
+                        .map(|f| f.to_string_lossy().chars().count())
+                        .unwrap_or(full.chars().count());
+                    self.inline_edit = Some((i, full));
                     self.inline_focus = true;
                 }
             }
@@ -1943,6 +2061,18 @@ impl App {
 
     /// Dialog windows: rename, copy/move to, describe, delete confirm, options.
     fn show_dialogs(&mut self, ctx: &egui::Context) {
+        // Modality: a full-screen layer under the dialog eats every click, so the window
+        // behind cannot be used while a dialog is open (Detlef: dialogs were not blocking).
+        if self.dlg.is_some() || self.lb_open {
+            let screen = ctx.screen_rect();
+            egui::Area::new(egui::Id::new("modal_dim"))
+                .order(egui::Order::Middle)
+                .fixed_pos(screen.min)
+                .show(ctx, |ui| {
+                    let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
+                    ui.painter().rect_filled(rect, 0.0, egui::Color32::from_black_alpha(70));
+                });
+        }
         // every dialog is tied to the folder it was opened in; a folder change closes
         // it instead of letting it read files that are no longer there (Detlef saw
         // crashes in Transform, Lightbox and Image properties)
@@ -2051,7 +2181,8 @@ impl App {
                     _ => {}
                 }
                 ui.horizontal(|ui| {
-                    if ui.button("OK").clicked() { commit = true; }
+                    if ui.button("OK").clicked()
+                || ui.input(|i| i.key_pressed(egui::Key::Enter)) { commit = true; }
                     if ui.button("Cancel").clicked() { cancel = true; }
                 });
             });
@@ -2067,15 +2198,16 @@ impl App {
                         else { self.status = format!("not a folder: {buf}"); }
                     }
                     Dlg::ConfirmDelete => {
-                        if let Some(p) = self.sel_path() {
-                            match std::fs::remove_file(&p) {
-                                Ok(()) => {
-                                    self.status = format!("deleted {}", p.display());
-                                    let root = self.root.clone();
-                                    self.scan(root);
-                                }
-                                Err(e) => self.status = format!("delete failed: {e}"),
+                        // Explorer deletes the whole selection, to the Recycle Bin
+                        let targets = self.sel_paths();
+                        match recycle::delete(&targets, false) {
+                            Ok(()) => {
+                                self.status = format!("{} file(s) moved to the Recycle Bin", targets.len());
+                                self.sel_set.clear();
+                                let root = self.root.clone();
+                                self.scan(root);
                             }
+                            Err(e) => self.status = format!("delete failed: {e}"),
                         }
                     }
                     Dlg::CopyTo(_) | Dlg::MoveTo(_) => {
@@ -2376,7 +2508,8 @@ impl App {
                 ui.label(egui::RichText::new("JPEG rotations are lossless; other formats are re-encoded.").weak());
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("Apply").clicked() { ok = true; }
+                    if ui.button("Apply").clicked()
+                || ui.input(|i| i.key_pressed(egui::Key::Enter)) { ok = true; }
                     if ui.button("Cancel").clicked() { cancel = true; }
                 });
             });
@@ -2599,7 +2732,8 @@ impl App {
                 });
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("Build").clicked() { build = true; }
+                    if ui.button("Build").clicked()
+                || ui.input(|i| i.key_pressed(egui::Key::Enter)) { build = true; }
                     if ui.button("Cancel").clicked() { cancel = true; }
                 });
             });
@@ -2650,7 +2784,8 @@ impl App {
                 ui.label(egui::RichText::new("Images per sheet 0 = everything on one sheet. Empty folder = beside the images.").weak());
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("Build").clicked() { ok = true; }
+                    if ui.button("Build").clicked()
+                || ui.input(|i| i.key_pressed(egui::Key::Enter)) { ok = true; }
                     if ui.button("Cancel").clicked() { cancel = true; }
                 });
             });
@@ -2674,7 +2809,8 @@ impl App {
         let mut ok = false;
         let mut cancel = false;
         let mut tpl = self.rename_tpl.clone();
-        let mut start = self.rename_start;
+        // if the template would collide with existing names, start after the highest
+        let mut start = self.rename_start.max(self.next_free_start());
 
         egui::Window::new("Rename series").collapsible(false).resizable(false)
             .open(&mut open).show(ctx, |ui| {
@@ -2713,7 +2849,8 @@ impl App {
                 });
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("OK").clicked() { ok = true; }
+                    if ui.button("OK").clicked()
+                || ui.input(|i| i.key_pressed(egui::Key::Enter)) { ok = true; }
                     if ui.button("Cancel").clicked() { cancel = true; }
                 });
             });
@@ -2846,12 +2983,38 @@ impl eframe::App for App {
         // transform used to clear the thumbnail cache *after* the grid had painted,
         // and wgpu rejected the frame ("Texture ... has been destroyed"). Any work that
         // frees textures now happens here, before a single widget is drawn.
+        if !self.select_after_scan.is_empty() {
+            let want = std::mem::take(&mut self.select_after_scan);
+            for (i, t) in self.thumbs.iter().enumerate() {
+                if want.iter().any(|w| w == &t.path) { self.sel_set.insert(i); }
+            }
+            self.selected = self.sel_set.iter().min().copied().or(self.selected);
+        }
+        // Clicking empty space clears the selection - handled at frame level so no scroll
+        // area or panel can swallow it (Detlef: "it does nothing").
+        if self.empty_click_clears && !self.view_mode && self.dlg.is_none() && self.inline_edit.is_none() {
+            let released = ctx.input(|i| i.pointer.primary_released());
+            if released && !self.press_dragged {
+                if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
+                    let hit = self.tile_rects.iter().any(|(_, r)| r.contains(p));
+                    if !hit {
+                        self.sel_set.clear();
+                        self.selected = None;
+                    }
+                }
+            }
+        }
         if let Some(target) = self.pending_scan.take() {
             self.pending_rescan = false;
             self.preview_tex = None;
             self.preview_for = None;
             self.preview_cache.clear();
             self.scan_now(target);
+        }
+        if !self.logged_start {
+            self.logged_start = true;
+            Self::input_log(&format!("startup {} focused={}", env!("CARGO_PKG_VERSION"),
+                ctx.input(|i| i.focused)));
         }
         if self.pending_rescan {
             self.pending_rescan = false;
@@ -2866,6 +3029,17 @@ impl eframe::App for App {
         // "some widget has focus": clicking a tile used to set focus and silence DEL,
         // the clipboard keys and the arrows.
         let typing = self.path_editing || self.dlg.is_some() || self.inline_edit.is_some();
+        if std::env::var_os("DET_VIEW_INPUT_LOG").is_some() {
+            let keys: Vec<String> = ctx.input(|i| {
+                let mut v: Vec<String> = i.raw.events.iter().map(|e| format!("{:?}", e)).collect();
+                if v.len() > 8 { v.truncate(8); }
+                v
+            });
+            if !keys.is_empty() {
+                Self::input_log(&format!("keys: {} | typing={} sel={:?}",
+                    keys.join(" "), typing, self.selected));
+            }
+        }
         if self.was_list != self.view_list {
             // switching views keeps the selection in sight (Detlef)
             self.was_list = self.view_list;
@@ -3039,6 +3213,7 @@ impl eframe::App for App {
             let mut moves: Vec<(usize, usize)> = Vec::new();
             let rows: Vec<(String, Option<egui::TextureHandle>)> = self.lb_order.iter().map(|n| (n.clone(), self.thumbs.iter().find(|t| t.path.file_name().map(|f| f.to_string_lossy() == *n).unwrap_or(false)).and_then(|t| t.tex.clone()))).collect();
             let mut tmpl = self.lb_template.clone();
+        let mut start = if self.rename_start > 1 { self.rename_start } else { self.next_free_start() };
             let mut open = true;
             let mut ok_click = false;
             let mut close_now = false;
@@ -3047,6 +3222,15 @@ impl eframe::App for App {
                 .default_pos([120.0, 60.0]).default_size([880.0, 660.0]).resizable(true).show(ctx, |ui| {
                 ui.label("Drag and drop the thumbnails to reorder them, then press OK to rename the images to the new order.");
                 ui.horizontal(|ui| { ui.label("template:"); ui.text_edit_singleline(&mut tmpl); });
+                ui.horizontal(|ui| {
+                    ui.label("start at:");
+                    // defaults to the next free number so an existing series is continued
+                    ui.add(egui::DragValue::new(&mut start).clamp_range(0..=999999));
+                    if ui.small_button("next free").on_hover_text(
+                        "continue after the highest number already in this folder").clicked() {
+                        start = self.next_free_start();
+                    }
+                });
                 ui.label(egui::RichText::new("# = position number (run width = zero padding), * = original name, \\ escapes").weak());
                 ui.separator();
                 let sel_bg = ui.visuals().selection.bg_fill;
@@ -3109,7 +3293,8 @@ impl eframe::App for App {
                 ui.separator();
                 ui.horizontal(|ui| {
                     if ui.button("Remove selected").clicked() { remove_sel = true; }
-                    if ui.button("OK - rename").clicked() { ok_click = true; }
+                    if ui.button("OK - rename").clicked()
+                || ui.input(|i| i.key_pressed(egui::Key::Enter)) { ok_click = true; }
                     if ui.button("Cancel").clicked() { close_now = true; }
                     if ui.button("Help").clicked() {
                         self.status = "Lightbox: drag a thumbnail onto another to reorder, click to mark it, Remove takes it out of the rename list. # is the running number (the run width sets zero padding), * is the original name.".into();
@@ -3128,7 +3313,8 @@ impl eframe::App for App {
                 self.lb_sel.clear();
                 self.status = "lightbox: removed from the rename list".into();
             }
-            if ok_click {
+            self.rename_start = start;
+        if ok_click {
                 let plan_rows = lightbox::plan(&self.lb_order, &self.lb_template, 1);
                 let empties: Vec<&String> = plan_rows.iter().filter(|r| r.1.is_empty()).map(|r| &r.0).collect();
                 let mut sorted: Vec<(String, String)> = plan_rows.clone(); sorted.sort_by(|a, b| a.1.cmp(&b.1));
@@ -3238,10 +3424,14 @@ impl eframe::App for App {
         let del_in_dialog = self.dlg.is_some() && ctx.input(|i| i.raw.events.iter().any(|e| matches!(e,
             egui::Event::Key { key: egui::Key::Delete, pressed: true, modifiers, .. } if modifiers.shift)));
         if del_in_dialog { self.dlg = None; }
+        if Self::raw_key(ctx, egui::Key::Delete, false) {
+            Self::input_log(&format!("DEL typed={} dialog={} inline={} selected={:?}",
+                typing, self.dlg.is_some(), self.inline_edit.is_some(), self.selected));
+        }
         if (del_in_dialog || !typing) && Self::raw_key(ctx, egui::Key::Delete, false) {
             // Explorer: DEL asks (our delete is already permanent), SHIFT+DEL just does it
             if ctx.input(|i| i.raw.events.iter().any(|e| matches!(e,
-                egui::Event::Key { key: egui::Key::Delete, pressed: true, modifiers, .. } if modifiers.shift))) {
+                egui::Event::Key { key: egui::Key::Delete, pressed: true, modifiers, .. } if modifiers.shift || modifiers.command))) {
                 let paths = self.sel_paths();
                 let mut done = 0usize;
                 let mut err = String::new();
@@ -3272,51 +3462,75 @@ impl eframe::App for App {
             self.tf_ops = [false; 5];
             if self.sel_path().is_some() { self.dlg = Some(Dlg::Transform); }
         }
-        // CTRL+C puts the selection on the Windows clipboard as real files, so it can be
-        // pasted in Explorer; CTRL+V copies whatever Explorer has into this folder
-        if Self::raw_key(ctx, egui::Key::C, true) {
+        // egui-winit does NOT deliver Key::C / Key::X / Key::V on Windows: it translates
+        // them into Event::Copy / Event::Cut / Event::Paste and returns early. And
+        // SHIFT+DELETE is mapped to Event::Cut as well, so waiting for Key::Delete never
+        // worked (Detlef: "shift+del does nothing"). These events are the real interface.
+        let (ev_copy, ev_cut, ev_paste, mods) = ctx.input(|i| (
+            i.raw.events.iter().any(|e| matches!(e, egui::Event::Copy)),
+            i.raw.events.iter().any(|e| matches!(e, egui::Event::Cut)),
+            i.raw.events.iter().any(|e| matches!(e, egui::Event::Paste(_))),
+            i.modifiers,
+        ));
+        if ev_copy && !typing {
             let files = self.sel_paths();
-            if !files.is_empty() {
-                let ok = clipboard::set_files(&files);
-                if ok {
-                    self.status = format!("copied {} file(s) to the clipboard", files.len());
-                } else {
-                    self.dlg = Some(Dlg::Notice(
-                        "Could not write the Windows clipboard - another program is holding it. \
-                         Try again in a moment.".into()));
-                }
+            if files.is_empty() {
+                self.status = "nothing selected to copy".into();
+            } else if clipboard::set_files(&files) {
+                Self::input_log(&format!("copy {} file(s) -> ok", files.len()));
+                self.status = format!("copied {} file(s) to the clipboard", files.len());
+            } else {
+                self.dlg = Some(Dlg::Notice(
+                    "Could not write the Windows clipboard - another program is holding it.".into()));
             }
         }
-        if Self::raw_key(ctx, egui::Key::X, true) {
-            let files = self.sel_paths();
-            if !files.is_empty() {
-                clipboard::set_files(&files);
-                self.status = format!("{} file(s) cut - paste to move", files.len());
-            }
-        }
-        if Self::raw_key(ctx, egui::Key::V, true) {
-            let files = clipboard::get_files();
-            if !files.is_empty() {
-                let (mut done, mut failed) = (0usize, 0usize);
-                for src in files {
-                    let Some(name) = src.file_name() else { failed += 1; continue };
-                    let mut dst = self.root.join(name);
-                    // never silently overwrite: add a counter like Explorer does
-                    let mut n = 2;
-                    while dst.exists() {
-                        let stem = std::path::Path::new(name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                        let ext = std::path::Path::new(name).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-                        dst = self.root.join(format!("{} ({}){}", stem, n, ext));
-                        n += 1;
-                        if n > 999 { break; }
+        if ev_cut && !typing {
+            if mods.shift && !mods.command {
+                // Windows maps SHIFT+DELETE to Cut; Explorer's meaning is delete for good
+                let paths = self.sel_paths();
+                match recycle::delete(&paths, true) {
+                    Ok(()) => {
+                        self.status = format!("permanently deleted {} file(s)", paths.len());
+                        self.sel_set.clear();
                     }
-                    if std::fs::copy(&src, &dst).is_ok() { done += 1; } else { failed += 1; }
+                    Err(e) => self.status = format!("delete failed: {e}"),
                 }
-                self.status = format!("pasted {} file(s){}", done, if failed > 0 { format!(", {failed} failed") } else { String::new() });
+                Self::input_log(&format!("shift+delete: {}", self.status));
                 let root = self.root.clone();
                 self.scan(root);
+            } else {
+                let files = self.sel_paths();
+                if !files.is_empty() && clipboard::set_files(&files) {
+                    self.status = format!("{} file(s) cut - paste to move", files.len());
+                }
             }
         }
+        // CTRL+V: egui never reports it for a file clipboard, so it comes from the watcher
+        #[cfg(windows)]
+        let paste_edge = {
+            // a CTRL+V pressed in another app must not land here later
+            if !ctx.input(|i| i.focused) {
+                let _ = PASTE_WANTED.swap(false, std::sync::atomic::Ordering::SeqCst);
+                false
+            } else {
+                PASTE_WANTED.swap(false, std::sync::atomic::Ordering::SeqCst)
+            }
+        };
+        #[cfg(not(windows))]
+        let paste_edge = false;
+        if ev_paste && !typing {
+            // text clipboard: egui already read it
+        }
+        if (paste_edge || (ev_paste && !typing)) && !typing {
+            let files = clipboard::get_files();
+            Self::input_log(&format!("paste event, clipboard has {} file(s)", files.len()));
+            if files.is_empty() {
+                self.status = "the clipboard holds no files".into();
+            } else {
+                self.paste_into_root(&files);
+            }
+        }
+        // older path, kept for layouts where a real key event does arrive
         // ---- 4: PAGE UP / PAGE DOWN walk the folder, the ACDSee legacy keys ----
         if !typing && ctx.input(|i| i.key_pressed(egui::Key::PageDown)) {
             self.step(1);
@@ -3886,6 +4100,7 @@ impl eframe::App for App {
             }
             if released {
                 self.press_pos = None;
+                self.press_dragged = false;
             }
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false]) // fill the panel, so the bar is at the edge
@@ -4028,10 +4243,30 @@ impl eframe::App for App {
                                     egui::pos2(rect.left() + 3.0, rect.bottom() - cp * 1.6),
                                     egui::vec2(rect.width() - 6.0, cp * 1.4));
                                 let mut buf = self.inline_edit.as_ref().map(|(_, b)| b.clone()).unwrap_or_default();
-                                let te = ui.put(band, egui::TextEdit::singleline(&mut buf)
-                                    .font(egui::FontId::proportional(cp)));
+                                let buf_len = buf.chars().count();
+                                // an Area floats above the grid instead of allocating space,
+                                // so the tiles must not shift while the box is open (Detlef)
+                                let te = egui::Area::new(egui::Id::new("inline_rename"))
+                                    .order(egui::Order::Foreground)
+                                    .fixed_pos(band.min)
+                                    .show(ui.ctx(), |ui| {
+                                        ui.set_width(band.width());
+                                        ui.add(egui::TextEdit::singleline(&mut buf)
+                                            .font(egui::FontId::proportional(cp))
+                                            .desired_width(band.width()))
+                                    }).inner;
                                 if let Some((_, b)) = self.inline_edit.as_mut() { *b = buf; }
-                                if self.inline_focus { te.request_focus(); self.inline_focus = false; }
+                                if self.inline_focus {
+                                    te.request_focus();
+                                    if let Some(mut st) = egui::text_edit::TextEditState::load(ui.ctx(), te.id) {
+                                        let end = self.inline_sel_len.min(buf_len);
+                                        st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                                            egui::text::CCursor::new(0),
+                                            egui::text::CCursor::new(end))));
+                                        st.store(ui.ctx(), te.id);
+                                    }
+                                    self.inline_focus = false;
+                                }
                                 if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                     inline_commit = Some(i);
                                 }
@@ -4183,13 +4418,21 @@ impl eframe::App for App {
                 }
             });
         });
+        if let Some((ei, _)) = self.inline_edit {
+            if self.selected != Some(ei) { self.inline_edit = None; } // clicked elsewhere
+        }
         if inline_cancel { self.inline_edit = None; }
         if let Some(i) = inline_commit {
             if let Some((_, new_stem)) = self.inline_edit.clone() {
                 if let Some(t) = self.thumbs.get(i) {
                     let src = t.path.clone();
                     let ext = src.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
-                    let name = if ext.is_empty() { new_stem.clone() } else { format!("{}.{}", new_stem, ext) };
+                    let typed = new_stem.trim().to_string();
+                    let name = if typed.contains('.') || ext.is_empty() {
+                        typed
+                    } else {
+                        format!("{}.{}", typed, ext)
+                    };
                     let dst = src.with_file_name(&name);
                     if new_stem.trim().is_empty() {
                         self.dlg = Some(Dlg::Notice("Rename cancelled: the name was empty.".into()));
@@ -4264,7 +4507,7 @@ fn run_with(renderer: eframe::Renderer, vb: egui::ViewportBuilder) -> eframe::Re
             | eframe::wgpu::Backends::METAL;
         opts.wgpu_options = cfg;
     }
-    eframe::run_native("DET_VIEW", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    eframe::run_native(&format!("DET_VIEW {} - {}", env!("CARGO_PKG_VERSION"), std::env::args().nth(1).unwrap_or_default()), opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
 }
 
 /// A Mesa-style software OpenGL placed next to the exe should win over DirectX:
@@ -4360,6 +4603,8 @@ fn chrono_like_now() -> String {
 
 fn main() -> eframe::Result<()> {
     install_crash_log();
+    #[cfg(windows)]
+    paste_watcher();
     // support switch: DET_VIEW_SELFTEST_PANIC=1 proves the crash log works
     if std::env::var("DET_VIEW_SELFTEST_PANIC").map(|v| v == "1").unwrap_or(false) {
         panic!("selftest: crash log check");
