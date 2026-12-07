@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.31 - 2026-12-07
+
+### Changed
+- **Tools offers only what applies**: "Install on this PC" while running portable, "Uninstall" once
+  installed, instead of both at all times.
+- **About says where this copy runs from** - the install folder, or that it is portable and how to
+  change that.
+
+### Note
+- Published as the target for 1.0.30's new startup check: start 1.0.30 and the offer should appear
+  on its own, without forcing the check.
+
 ## 1.0.30 - 2026-12-07
 
 ### Fixed

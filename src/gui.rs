@@ -2832,6 +2832,12 @@ impl App {
         egui::Window::new("About DET_VIEW").collapsible(false).resizable(false)
             .default_pos([260.0, 160.0]).open(&mut open).show(ctx, |ui| {
                 ui.heading(format!("DET_VIEW {}", env!("CARGO_PKG_VERSION")));
+                let where_from = if install::app_installed() {
+                    format!("Installed in {}", install::programs_dir().display())
+                } else {
+                    "Portable folder - Tools > Install on this PC adds shortcuts".to_string()
+                };
+                ui.label(egui::RichText::new(where_from).small());
                 ui.label("A fast image browser and viewer for Windows x64.");
                 ui.label(egui::RichText::new("MIT licensed - https://github.com/RetroUpgrade-YouTube/det_view").weak());
                 ui.separator();
@@ -3095,8 +3101,11 @@ impl App {
                 if ui.button("Lightbox").clicked() { act = Some(Act::Lightbox); ui.close_menu(); }
                 ui.separator();
                 if ui.button("Convert selection to...").clicked() { act = Some(Act::Convert); ui.close_menu(); }
-                if ui.button("Install on this PC...").clicked() { act = Some(Act::InstallOnPc); ui.close_menu(); }
-                if ui.button("Uninstall...").clicked() { act = Some(Act::RemoveFromPc); ui.close_menu(); }
+                if install::app_installed() {
+                    if ui.button("Uninstall...").clicked() { act = Some(Act::RemoveFromPc); ui.close_menu(); }
+                } else {
+                    if ui.button("Install on this PC...").clicked() { act = Some(Act::InstallOnPc); ui.close_menu(); }
+                }
                 ui.separator();
                 if ui.button("Check for updates").clicked() { act = Some(Act::CheckUpdates); ui.close_menu(); }
                 if ui.button("Associate image types with DET_VIEW...").clicked() { act = Some(Act::Associate); ui.close_menu(); }
