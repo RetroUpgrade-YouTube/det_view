@@ -13,7 +13,7 @@ mod bitmap_font;
 use image::{ImageBuffer, Rgb, RgbImage};
 
 pub const DEFAULT_COLUMNS: u32 = 5; // verified original default (decompiled settings initializer FUN_1000f120: rows=columns=5, max=10/10)
-pub const DEFAULT_CELL: u32 = 128;
+pub const DEFAULT_CELL: u32 = 320;
 
 /// fit one image into the cell box without upscaling; nearest-neighbour means exact
 pub fn fit_size(w: u32, h: u32, cell: u32) -> (u32, u32) {
@@ -70,9 +70,9 @@ pub fn render_named(cells: &[(ImageBuffer<Rgb<u8>, Vec<u8>>, u32, u32)], labels:
     // and the image is centred in what is left, with a small margin (Detlef)
     // the font is 8 px: scale it with the cell so the sheet is readable, not just
     // evenly spaced (Detlef: "everything is merged into each other")
-    let text_scale = (cell / 140).clamp(1, 4);
+    let text_scale = (cell / 170).clamp(1, 3);
     let band = if opts.labels { bitmap_font::H as u32 * text_scale + 4 } else { 0 };
-    let margin = 3u32;
+    let margin = 2u32;
     for ((img, _, _), (x, y, _fw, _fh)) in cells.iter().zip(rects.iter()) {
         // the cell, not the fitted rect, is what we lay out inside
         let avail_w = cell.saturating_sub(margin * 2).max(1);
@@ -104,8 +104,12 @@ pub fn render_named(cells: &[(ImageBuffer<Rgb<u8>, Vec<u8>>, u32, u32)], labels:
             let band_y = cy0 + cell.saturating_sub(band);
             // clip the caption to its own cell, otherwise long names run into the
             // neighbouring cells and merge into one unreadable line (Detlef)
-            let max_w = cell.saturating_sub(margin * 2).max(8);
-            let mut label: String = name.chars().take(max_w as usize / (bitmap_font::W + 1) as usize).collect();
+            // the character budget must account for the font scale, otherwise a 2x
+            // caption is truncated to a handful of glyphs (Detlef: "unreadable")
+            let max_w = cell.saturating_sub(margin * 2 + 2).max(8);
+            let per_char = (bitmap_font::W + 1) * text_scale;
+            let budget = (max_w / per_char).max(3) as usize;
+            let mut label: String = name.chars().take(budget).collect();
             let mut clipped = label.chars().count() < name.chars().count() && !name.is_empty();
             while bitmap_font::text_size_scaled(&label, text_scale).0 > max_w && !label.is_empty() {
                 label.pop();

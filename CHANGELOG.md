@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.0.32 - 2026-12-07
+
+### Added
+- **Screenshots from the clipboard.** When the clipboard gains an image - Win+Shift+S, the Print
+  key, or any program that publishes a DIB - DET_VIEW offers to save it as a PNG in the current
+  folder, with an editable name (`clipboard-YYYYMMDD-HHMMSS.png`) and the new file selected.
+  Files on the clipboard are never mistaken for an image. Verified against a real `CF_DIB`; there
+  is also `det_view.exe clipboard-save <file>` for scripting.
+- **BACKSPACE goes one folder up**, and at a drive root it lists all drives ("This PC").
+- **HOME / END** jump to the first and last image.
+
+### Fixed
+- **Contact sheet rebuilt.** 320 px cells by default, captions scaled to the cell and clipped to
+  it (the old scale/truncation arithmetic produced either 8 px text or `5050-01-12..`), a small
+  margin, and centred pictures. Numbers continue the series instead of overwriting.
+- **Conversion shows a percentage** with a count, counting skips and failures too, and Cancel
+  stops after the current image.
+- **The progress dialog's dim layer sat on top of its own buttons**, which is why clicking
+  anywhere seemed to disable the dialog. It is now underneath.
+- **A modal dialog no longer lets a drag behind it change the selection** (the marquee is driven
+  from the pointer and ignored the layer).
+- **Details view**: clicking empty space clears the selection, and right-clicking it opens the
+  folder menu.
+
+### Changed
+- Version in the title bar; DEL goes to the Recycle Bin after asking, SHIFT+DEL deletes for good
+  after asking.
+
 ## 1.0.31 - 2026-12-07
 
 ### Changed

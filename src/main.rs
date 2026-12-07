@@ -22,6 +22,7 @@ mod sheet;
 mod gallery;
 #[path = "lightbox.rs"]
 mod lightbox;
+mod clipimg;
 
 const EXTS: &[&str] = &[
     "jpg","jpeg","png","gif","bmp","tif","tiff","webp","ico","tga","qoi","pnm",
@@ -666,6 +667,20 @@ fn main() {
     }
 
     let result = match positional.first().map(|s| s.as_str()) {
+        Some("clipboard-save") => {
+            // save whatever image is on the clipboard (screenshots included)
+            match clipimg::read_image() {
+                Some(img) => {
+                    let out = positional.get(1).map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from("clipboard.png"));
+                    match clipimg::save_png(&img, &out) {
+                        Ok(()) => { println!("{}x{} -> {}", img.width, img.height, out.display()); Ok(()) }
+                        Err(e) => Err(e),
+                    }
+                }
+                None => Err("no image on the clipboard".into()),
+            }
+        }
         Some("bench") => {
             let folder = positional.get(1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
             cmd_bench(&folder, limit).map_err(|e| e.to_string())

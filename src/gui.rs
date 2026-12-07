@@ -29,6 +29,7 @@ mod settings;
 mod clipboard;
 mod recycle;
 mod update;
+mod clipimg;
 mod install;
 
 const THUMB_MAX: u32 = 512;
@@ -152,6 +153,10 @@ struct App {
     select_after_scan: Vec<PathBuf>,
     update_offer: Option<String>,
     update_pending: Option<(String, String)>,
+    clip_image: Option<clipimg::ClipImage>,
+    drives_view: bool,
+    clip_seq: u32,
+    clip_prompted: bool,
     update_rx: Option<std::sync::mpsc::Receiver<Result<update::Latest, String>>>,
     update_checked: bool,
     dlg_buf: String,
@@ -168,6 +173,8 @@ struct App {
     bg_task: Option<std::sync::mpsc::Receiver<(String, Option<PathBuf>)>>,
     bg_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     bg_label: String,
+    bg_counter: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    bg_total: usize,
     last_out: Option<PathBuf>,
     lb_template: String,
     lb_order: Vec<String>,
@@ -299,7 +306,7 @@ impl App {
             last_save: Instant::now(),
             title_for: None,
             dir_edit_focus: false,
-            sheet_cell: 200,
+            sheet_cell: 320,
             sheet_cols: 5,
             sheet_per: 0,
             sheet_name: "sheet_###.png".to_string(),
@@ -316,6 +323,10 @@ impl App {
             select_after_scan: Vec::new(),
             update_offer: None,
             update_pending: None,
+            clip_image: None,
+            drives_view: false,
+            clip_seq: 0,
+            clip_prompted: false,
             update_rx: None,
             update_checked: false,
             dlg_buf: String::new(),
@@ -332,6 +343,8 @@ impl App {
             bg_task: None,
             bg_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             bg_label: String::new(),
+            bg_counter: None,
+            bg_total: 0,
             last_out: None,
             lb_order: Vec::new(),
             ok_pending: false,
@@ -958,6 +971,38 @@ impl App {
         }
     }
 
+    /// clipboard-YYYYMMDD-HHMMSS.png, so two screenshots do not collide.
+    fn default_clip_name(&self) -> String {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let (y, mo, d, h, mi, s) = Self::civil_from_unix(secs);
+        format!("clipboard-{:04}{:02}{:02}-{:02}{:02}{:02}.png", y, mo, d, h, mi, s)
+    }
+
+    fn civil_from_unix(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
+        let days = (secs / 86_400) as i64;
+        let rem = (secs % 86_400) as u32;
+        let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+        // Howard Hinnant's civil_from_days
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = (z - era * 146_097) as u64;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe as i64 + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+        ((if m <= 2 { y + 1 } else { y }), m, d, h, mi, s)
+    }
+
+    /// Every drive letter that exists, the way Explorer lists them.
+    fn drives() -> Vec<char> {
+        ('A'..='Z')
+            .filter(|c| std::path::Path::new(&format!("{}:\\", c)).exists())
+            .collect()
+    }
+
     fn step(&mut self, delta: i32) {
         if self.thumbs.is_empty() {
             return;
@@ -1093,6 +1138,9 @@ impl App {
         self.bg_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
         let cancel_conv = self.bg_cancel.clone();
         let (tx, rx) = std::sync::mpsc::channel();
+        let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        self.bg_counter = Some(counter.clone());
+        self.bg_total = files.len();
         self.bg_label = format!("converting {} image(s) to {}...", files.len(), fmt.to_uppercase());
         std::thread::spawn(move || {
             let _ = std::fs::create_dir_all(&dir);
@@ -1108,12 +1156,13 @@ impl App {
             let mut first: Option<std::path::PathBuf> = None;
             for src in &files {
                 if cancel_conv.load(std::sync::atomic::Ordering::Relaxed) { break; }
+                let counter = counter.clone();
                 let stem = src.file_stem().unwrap_or_default().to_string_lossy().to_string();
                 let dst = dir.join(format!("{}.{}", stem, if fmt == "jpeg" { "jpg" } else { &fmt }));
-                if dst == *src { skipped += 1; continue; }
+                if dst == *src { skipped += 1; counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed); continue; }
                 if dst.exists() {
-                    if overwrite == 2 { skipped += 1; continue; }
-                    if overwrite == 0 { skipped += 1; continue; } // "ask" skips; nothing prompts in a worker
+                    if overwrite == 2 { skipped += 1; counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed); continue; }
+                    if overwrite == 0 { skipped += 1; counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed); continue; } // "ask" skips; nothing prompts in a worker
                 }
                 let img = match legacy::load_any(src) { Ok(i) => i, Err(_) => { failed += 1; continue } };
                 let rgb = img.to_rgb8();
@@ -1141,6 +1190,7 @@ impl App {
                     }
                     Err(_) => failed += 1,
                 }
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             let msg = format!("converted {} -> {} images in {} ({} skipped, {} failed)",
                               fmt.to_uppercase(), done, dir.display(), skipped, failed);
@@ -1492,6 +1542,20 @@ impl App {
                 }
             }
         }
+        if ui.input(|i| i.pointer.primary_released()) && self.empty_click_clears {
+            if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
+                if !self.tile_rects.iter().any(|(_, r)| r.contains(p)) {
+                    self.sel_set.clear();
+                    self.selected = None;
+                }
+            }
+        }
+        // right-click on empty space: the folder actions, as in the thumbnail view
+        bg.context_menu(|ui| {
+            if ui.button("New Folder").clicked() { ctx_act_list = Some(Act::NewFolder); ui.close_menu(); }
+            if ui.button("Select all files").clicked() { ctx_act_list = Some(Act::SelectAll); ui.close_menu(); }
+            if ui.button("Refresh").clicked() { ctx_act_list = Some(Act::Refresh); ui.close_menu(); }
+        });
         if let Some(i) = open_img {
             self.selected = Some(i);
             self.view_mode = true;
@@ -1620,8 +1684,15 @@ impl App {
                 let out = if labels.is_empty() { sheet::render(&cells, cols, cell) }
                           else { sheet::render_named(&cells, &labels, cols, cell, &opts) };
                 // a run of # becomes the sheet number: sheet_###.png -> sheet_001.png
-                let name = lightbox::apply_template("", &pattern, n, 1);
-                let dst = dir.join(&name);
+                let mut name = lightbox::apply_template("", &pattern, n, 1);
+                let mut dst = dir.join(&name);
+                // never overwrite silently: continue the series after the last existing file
+                let mut bump = 0u32;
+                while dst.exists() && bump < 999 {
+                    bump += 1;
+                    name = lightbox::apply_template("", &pattern, n + bump as usize, 1);
+                    dst = dir.join(&name);
+                }
                 if image::DynamicImage::ImageRgb8(out).save(&dst).is_ok() { made.push(dst); }
             }
             let msg = if made.is_empty() {
@@ -1883,6 +1954,8 @@ enum Dlg {
     Notice(String),
     UpdateOffer(String, String), // tag, release page
     ConfirmUninstall,
+    ConfirmPermanentDelete,
+    ClipboardImage,
 }
 
 impl App {
@@ -2216,11 +2289,36 @@ impl App {
                 Dlg::Notice(_) => "DET_VIEW",
                 Dlg::UpdateOffer(..) => "Update available",
                 Dlg::ConfirmUninstall => "Uninstall",
+                Dlg::ConfirmPermanentDelete => "Delete permanently",
+                Dlg::ClipboardImage => "Image on the clipboard",
             };
             egui::Window::new(title).collapsible(false).resizable(false).open(&mut keep).show(ctx, |ui| {
                 match &d {
                     Dlg::Notice(msg) => {
                         ui.label(msg.clone());
+                    }
+                    Dlg::ClipboardImage => {
+                        ui.label("An image is on the clipboard - a screenshot, for example.");
+                        ui.add_space(4.0);
+                        ui.label("Save it as a PNG in this folder?");
+                        ui.horizontal(|ui| {
+                            ui.label("file name:");
+                            let r = ui.text_edit_singleline(&mut self.dlg_buf);
+                            if !self.dlg_buf_focus && self.dlg_buf.is_empty() {
+                                self.dlg_buf = self.default_clip_name();
+                                r.request_focus();
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new("Saving does not touch the clipboard contents.").small());
+                    }
+                    Dlg::ClipboardImage => { self.status = "save the clipboard image".into(); }
+                    Dlg::ConfirmPermanentDelete => {
+                        let n = self.sel_paths().len().max(1);
+                        ui.label(format!("Permanently delete {} file(s)?", n));
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new(
+                            "This does not use the Recycle Bin and cannot be undone.").small());
                     }
                     Dlg::ConfirmUninstall => {
                         ui.label("Remove the installed copy of DET_VIEW?");
@@ -2324,6 +2422,51 @@ impl App {
                 let buf = self.dlg_buf.trim().to_string();
                 match d {
                     Dlg::Props | Dlg::Transform | Dlg::UpdateOffer(..) | Dlg::Notice(_) => {}
+                    Dlg::ClipboardImage => {
+                        if let Some(img) = self.clip_image.clone() {
+                            let name = if buf.is_empty() { self.default_clip_name() } else { buf.clone() };
+                            let name = if name.to_ascii_lowercase().ends_with(".png") { name } else { format!("{}.png", name) };
+                            let path = self.root.join(&name);
+                            if path.exists() {
+                                self.status = format!("not saved: {} already exists", name);
+                            } else {
+                                match clipimg::save_png(&img, &path) {
+                                    Ok(()) => {
+                                        self.status = format!("saved {}", name);
+                                        self.select_after_scan = vec![path.clone()];
+                                        let root = self.root.clone();
+                                        self.scan(root);
+                                    }
+                                    Err(e) => self.status = format!("could not save: {e}"),
+                                }
+                            }
+                            self.clip_image = None;
+                        }
+                    }
+                    Dlg::ConfirmPermanentDelete => {
+                        let targets = self.sel_paths();
+                        match recycle::delete(&targets, true) {
+                            Ok(()) => {
+                                self.status = format!("permanently deleted {} file(s)", targets.len());
+                                self.sel_set.clear();
+                                let root = self.root.clone();
+                                self.scan(root);
+                            }
+                            Err(e) => self.status = format!("delete failed: {e}"),
+                        }
+                    }
+                    Dlg::ConfirmPermanentDelete => {
+                        let targets = self.sel_paths();
+                        match recycle::delete(&targets, true) {
+                            Ok(()) => {
+                                self.status = format!("permanently deleted {} file(s)", targets.len());
+                                self.sel_set.clear();
+                                let root = self.root.clone();
+                                self.scan(root);
+                            }
+                            Err(e) => self.status = format!("delete failed: {e}"),
+                        }
+                    }
                     Dlg::ConfirmUninstall => {
                         let mut problems = Vec::new();
                         if let Err(e) = install::remove_app() { problems.push(e); }
@@ -2740,7 +2883,7 @@ impl App {
         let screen = ctx.screen_rect();
         egui::Area::new(egui::Id::new("bg_dim"))
             .fixed_pos(screen.min)
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Middle)
             .show(ctx, |ui| {
                 ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
                 ui.painter().rect_filled(screen, 0.0, egui::Color32::from_black_alpha(150));
@@ -2753,6 +2896,14 @@ impl App {
                     ui.spinner();
                     ui.label(label);
                 });
+                if let Some(counter) = &self.bg_counter {
+                    let done = counter.load(std::sync::atomic::Ordering::Relaxed);
+                    let total = self.bg_total.max(1);
+                    let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
+                    ui.add_space(6.0);
+                    ui.add(egui::ProgressBar::new(frac).show_percentage()
+                        .text(format!("{} / {}", done, total)));
+                }
                 ui.add_space(8.0);
                 ui.label(egui::RichText::new("ESC or Cancel stops after the current image.").weak());
                 ui.add_space(6.0);
@@ -3213,6 +3364,24 @@ impl eframe::App for App {
                 self.dlg = Some(Dlg::UpdateOffer(tag, url));
             }
         }
+        // Screenshots: when the clipboard gains an image (and no files), offer to save it.
+        let seq = clipimg::sequence();
+        if seq != self.clip_seq {
+            self.clip_seq = seq;
+            self.clip_prompted = false;
+            if clipimg::has_image() {
+                if let Some(img) = clipimg::read_image() {
+                    self.clip_image = Some(img);
+                }
+            }
+        }
+        if self.clip_image.is_some() && !self.clip_prompted
+            && self.dlg.is_none() && self.inline_edit.is_none() {
+            self.clip_prompted = true;
+            self.dlg_buf = self.default_clip_name();
+            self.dlg_buf_focus = false;
+            self.dlg = Some(Dlg::ClipboardImage);
+        }
         if let Some(target) = self.pending_scan.take() {
             self.pending_rescan = false;
             self.preview_tex = None;
@@ -3338,6 +3507,8 @@ impl eframe::App for App {
                     if out.is_some() { self.last_out = out; }
                     self.bg_task = None;
                     self.bg_label.clear();
+                    self.bg_counter = None;
+                    self.bg_total = 0;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     ctx.request_repaint_after(std::time::Duration::from_millis(120));
@@ -3572,7 +3743,34 @@ impl eframe::App for App {
             self.last_advance = Instant::now();
         }
 
-        if !typing && (ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) || ctx.input(|i| i.key_pressed(egui::Key::ArrowDown))) {
+        let nav_raw = |k: egui::Key| Self::raw_key(ctx, k, false);
+        // HOME / END: first / last image, as in Explorer
+        if !typing && nav_raw(egui::Key::Home) {
+            if !self.thumbs.is_empty() {
+                self.sel_set.clear();
+                self.selected = Some(0);
+                self.scroll_to_sel = true;
+                self.sel_anchor = Some(0);
+            }
+        }
+        if !typing && nav_raw(egui::Key::End) {
+            if !self.thumbs.is_empty() {
+                let last = self.thumbs.len() - 1;
+                self.sel_set.clear();
+                self.selected = Some(last);
+                self.scroll_to_sel = true;
+                self.sel_anchor = Some(last);
+            }
+        }
+        // BACKSPACE: one level up (Explorer)
+        if !typing && nav_raw(egui::Key::Backspace) {
+            match self.root.parent() {
+                Some(parent) => { let p = parent.to_path_buf(); self.drives_view = false; self.scan(p); }
+                // a drive root has no parent: show all drives, like Explorer's "This PC"
+                None => { self.drives_view = true; self.status = "This PC".into(); }
+            }
+        }
+        if !typing && (nav_raw(egui::Key::ArrowRight) || ctx.input(|i| i.key_pressed(egui::Key::ArrowDown))) {
             let shift = ctx.input(|i| i.modifiers.shift);
             let from = self.sel_anchor.or(self.selected);
             self.step(1);
@@ -3590,7 +3788,7 @@ impl eframe::App for App {
             }
             self.last_advance = Instant::now();
         }
-        if !typing && (ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) || ctx.input(|i| i.key_pressed(egui::Key::ArrowUp))) {
+        if !typing && (nav_raw(egui::Key::ArrowLeft) || ctx.input(|i| i.key_pressed(egui::Key::ArrowUp))) {
             let shift = ctx.input(|i| i.modifiers.shift);
             let from = self.sel_anchor.or(self.selected);
             self.step(-1);
@@ -3696,18 +3894,10 @@ impl eframe::App for App {
         }
         if ev_cut && !typing {
             if mods.shift && !mods.command {
-                // Windows maps SHIFT+DELETE to Cut; Explorer's meaning is delete for good
-                let paths = self.sel_paths();
-                match recycle::delete(&paths, true) {
-                    Ok(()) => {
-                        self.status = format!("permanently deleted {} file(s)", paths.len());
-                        self.sel_set.clear();
-                    }
-                    Err(e) => self.status = format!("delete failed: {e}"),
-                }
-                Self::input_log(&format!("shift+delete: {}", self.status));
-                let root = self.root.clone();
-                self.scan(root);
+                // Windows maps SHIFT+DELETE to Cut; Explorer's meaning is delete for good.
+                // Asking first keeps a mis-typed chord from destroying originals.
+                Self::input_log("shift+delete: asking for confirmation");
+                self.dlg = Some(Dlg::ConfirmPermanentDelete);
             } else {
                 let files = self.sel_paths();
                 if !files.is_empty() && clipboard::set_files(&files) {
@@ -4281,6 +4471,30 @@ impl eframe::App for App {
                     });
                 }
             }
+            if self.drives_view {
+                ui.add_space(6.0);
+                ui.heading("This PC");
+                ui.label(egui::RichText::new("pick a drive - BACKSPACE or ESC returns to the folder").weak());
+                ui.add_space(10.0);
+                let mut pick: Option<char> = None;
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for d in Self::drives() {
+                            let label = format!("{}:\\", d);
+                            if ui.add_sized([170.0, 54.0],
+                                egui::Button::new(egui::RichText::new(label).size(18.0))).clicked() {
+                                pick = Some(d);
+                            }
+                        }
+                    });
+                });
+                if let Some(d) = pick {
+                    self.drives_view = false;
+                    self.scan(std::path::PathBuf::from(format!("{}:\\", d)));
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) { self.drives_view = false; }
+                return;
+            }
             let cell = self.thumb_px;
             let mut empty_act: Option<Act> = None;
             let cp = Self::caption_px(cell);
@@ -4290,9 +4504,13 @@ impl eframe::App for App {
             let bg_resp = ui.interact(pane_rect, egui::Id::new("pane_bg"), egui::Sense::click_and_drag());
             // Marquee and empty-click are driven from the pointer directly: relying on the
             // scroll area to pass clicks through never worked (Detlef: "nothing happens").
+            // a modal dialog owns the mouse: no marquee, no click-to-select behind it
+            let modal = self.dlg.is_some() || self.lb_open;
             let (pressed, down, released, pos) = ui.input(|i| (
-                i.pointer.primary_pressed(), i.pointer.primary_down(),
-                i.pointer.primary_released(), i.pointer.interact_pos()));
+                !modal && i.pointer.primary_pressed(),
+                !modal && i.pointer.primary_down(),
+                i.pointer.primary_released(),
+                i.pointer.interact_pos()));
             if pressed {
                 self.press_pos = pos;
                 self.press_dragged = false;
