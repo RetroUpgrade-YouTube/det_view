@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.0.28 - 2026-12-07
+
+### Fixed
+- **Uninstall left the shortcuts behind and a console window appeared.** The shortcuts are now
+  removed by the program itself from every place one can land (Desktop, a OneDrive-redirected
+  Desktop, the public Desktop, Start Menu) instead of a PowerShell call whose failure was
+  invisible. The removal no longer writes a batch file that deletes itself - that is what printed
+  "The batch file cannot be found" - and it runs hidden, so no window appears.
+- **The update script had the same self-deletion flaw** and now lives outside the folder it
+  removes.
+- **The shortcuts now use DET_VIEW's icon.** The icon was in the repository but was neither
+  shipped nor referenced, so shortcuts fell back to the executable, which carries no icon
+  resource. The .ico ships in the package, the shortcut points at it, and the window uses the same
+  artwork.
+- **"Don't ask again for this version"** in the update dialog. The skipped version is remembered;
+  a newer one is offered normally.
+
 ## 1.0.27 - 2026-12-07
 
 ### Fixed

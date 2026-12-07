@@ -202,15 +202,15 @@ pub fn stage_update(tag: &str) -> Result<std::path::PathBuf, String> {
     let dest = std::env::current_exe().map_err(|e| e.to_string())?
         .parent().map(|p| p.to_path_buf()).ok_or("no program folder")?;
 
-    let bat = tmp.join("apply-update.cmd");
+    // outside tmp: the script deletes tmp, and a batch file cannot delete itself
+    let bat = std::env::temp_dir().join("det_view_apply_update.cmd");
     let script = format!(
         "@echo off\r\n\
          timeout /t 3 /nobreak >nul\r\n\
          xcopy \"{}\\*\" \"{}\\*\" /E /Y /I >nul\r\n\
-         start \"\" \"{}\\det_view-gui.exe\"\r\n\
          rd /s /q \"{}\" >nul 2>&1\r\n\
-         del \"%~f0\"\r\n",
-        inner.display(), dest.display(), dest.display(), tmp.display());
+         start \"\" \"{}\\det_view-gui.exe\"\r\n",
+        inner.display(), dest.display(), tmp.display(), dest.display());
     std::fs::write(&bat, script).map_err(|e| e.to_string())?;
     Ok(bat)
 }

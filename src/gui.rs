@@ -924,7 +924,9 @@ impl App {
         match rx.recv_timeout(std::time::Duration::from_secs(12)) {
             Ok(Ok(latest)) => {
                 let current = env!("CARGO_PKG_VERSION");
-                if update::is_newer(&latest.tag, current) {
+                let skipped = settings::load().get("skipped_update")
+                    .map(|v| v == latest.tag.as_str()).unwrap_or(false);
+                if update::is_newer(&latest.tag, current) && !skipped {
                     self.update_offer = Some(latest.url.clone());
                     self.dlg = Some(Dlg::UpdateOffer(latest.tag.clone(), latest.url.clone()));
                     self.status = format!("update available: {}", latest.tag);
@@ -2228,6 +2230,14 @@ impl App {
                         ui.add_space(4.0);
                         ui.label("Update now downloads the new build and restarts DET_VIEW.");
                         ui.label("Your settings, cache and images are not touched.");
+                        let mut skip = settings::load().get("skipped_update")
+                            .map(|v| v == tag.as_str()).unwrap_or(false);
+                        if ui.checkbox(&mut skip, "Don't ask again for this version").changed() {
+                            let mut m = settings::load();
+                            if skip { m.insert("skipped_update".to_string(), tag.clone()); }
+                            else { m.remove("skipped_update"); }
+                            settings::save(&m);
+                        }
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             if ui.button("Update now").clicked() {
@@ -2288,7 +2298,7 @@ impl App {
                         use std::os::windows::process::CommandExt;
                         // detach so the copy can happen after this process exits
                         let _ = std::process::Command::new("cmd")
-                            .args(["/C", "start", "", &script.display().to_string()])
+                            .args(["/C", &script.display().to_string()])
                             .creation_flags(0x0800_0000)
                             .spawn();
                         self.dlg = None;
@@ -2313,15 +2323,7 @@ impl App {
                             .and_then(|p| p.parent().map(|d| d.to_path_buf()));
                         let installed = install::programs_dir();
                         if here.as_deref() == Some(installed.as_path()) {
-                            let bat = std::env::temp_dir().join("det_view_uninstall.cmd");
-                            let _ = std::fs::write(&bat, format!(
-                                "@echo off\r\ntimeout /t 2 /nobreak >nul\r\nrd /s /q \"{}\" >nul 2>&1\r\ndel \"%~f0\"\r\n",
-                                installed.display()));
-                            use std::os::windows::process::CommandExt;
-                            let _ = std::process::Command::new("cmd")
-                                .args(["/C", "start", "", &bat.display().to_string()])
-                                .creation_flags(0x0800_0000)
-                                .spawn();
+                            let _ = install::schedule_self_removal();
                             std::process::exit(0);
                         }
                         self.status = if problems.is_empty() {
@@ -3167,7 +3169,9 @@ impl eframe::App for App {
             if let Ok(result) = rx.try_recv() {
                 self.update_rx = None;
                 if let Ok(latest) = result {
-                    if update::is_newer(&latest.tag, env!("CARGO_PKG_VERSION")) {
+                    let skipped = settings::load().get("skipped_update")
+                        .map(|v| v == latest.tag.as_str()).unwrap_or(false);
+                    if update::is_newer(&latest.tag, env!("CARGO_PKG_VERSION")) && !skipped {
                         self.update_offer = Some(latest.url.clone());
                         self.dlg = Some(Dlg::UpdateOffer(latest.tag, latest.url));
                     }
@@ -4779,8 +4783,17 @@ fn main() -> eframe::Result<()> {
     if std::env::var("DET_VIEW_SELFTEST_PANIC").map(|v| v == "1").unwrap_or(false) {
         panic!("selftest: crash log check");
     }
+    // one icon for the window, the taskbar and (via det_view.ico) the shortcuts
+    let icon = image::load_from_memory(include_bytes!("../assets/det_view_icon.png"))
+        .ok()
+        .map(|i| {
+            let rgba = i.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            egui::IconData { rgba: rgba.into_raw(), width: w, height: h }
+        });
     let mut vb = egui::ViewportBuilder::default()
         .with_inner_size([1280.0, 860.0])
+        .with_icon(icon.unwrap_or_default())
         .with_transparent(false); // never ask for a translucent surface
     if let Some(ic) = app_icon() {
         vb = vb.with_icon(Arc::new(ic)); // our logo on the window (egui 0.29: with_icon takes Arc<IconData>)

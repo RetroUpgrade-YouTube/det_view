@@ -242,7 +242,7 @@ pub fn copy_to_programs() -> Result<std::path::PathBuf, String> {
         .ok_or_else(|| "cannot locate the program folder".to_string())?;
     let dst = programs_dir();
     std::fs::create_dir_all(&dst).map_err(|e| format!("cannot create {}: {e}", dst.display()))?;
-    for name in ["det_view-gui.exe", "det_view.exe", "DET_VIEW-Manual.pdf"] {
+    for name in ["det_view-gui.exe", "det_view.exe", "DET_VIEW-Manual.pdf", "det_view.ico"] {
         let from = src.join(name);
         if from.exists() {
             std::fs::copy(&from, dst.join(name)).map_err(|e| format!("cannot copy {name}: {e}"))?;
@@ -255,6 +255,9 @@ pub fn copy_to_programs() -> Result<std::path::PathBuf, String> {
 pub fn make_shortcuts() -> Result<(), String> {
     let dir = programs_dir();
     let target = dir.join("det_view-gui.exe");
+    // the exe carries no icon resource, so the shortcut uses the shipped .ico
+    let icon = dir.join("det_view.ico");
+    let icon_arg = if icon.exists() { icon.display().to_string() } else { target.display().to_string() };
     let script = format!(
         "$ws = New-Object -ComObject WScript.Shell; \
          $desktop = [Environment]::GetFolderPath('Desktop'); \
@@ -266,22 +269,70 @@ pub fn make_shortcuts() -> Result<(), String> {
            $s.IconLocation = '{}'; \
            $s.Description = 'DET_VIEW image browser'; \
            $s.Save() }}",
-        target.display(), dir.display(), target.display());
+        target.display(), dir.display(), icon_arg);
     run_hidden("powershell", &["-NoProfile", "-NonInteractive", "-Command", &script])
 }
 
 /// Remove the shortcuts and the installed folder. The running copy is untouched.
 pub fn remove_app() -> Result<(), String> {
-    let script = "$ws = New-Object -ComObject WScript.Shell; \
-        foreach ($p in @((Join-Path ([Environment]::GetFolderPath('Desktop')) 'DET_VIEW.lnk'), \
-                         (Join-Path ([Environment]::GetFolderPath('Programs')) 'DET_VIEW.lnk'))) {{ \
-          if (Test-Path $p) {{ Remove-Item $p -Force }} }}";
-    run_hidden("powershell", &["-NoProfile", "-NonInteractive", "-Command", script])?;
-    let dir = programs_dir();
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).map_err(|e| format!("cannot remove {}: {e}", dir.display()))?;
+    // every place a shortcut can land, so a stale one cannot survive an uninstall
+    let mut removed = 0usize;
+    for lnk in shortcut_paths() {
+        if lnk.exists() && std::fs::remove_file(&lnk).is_ok() { removed += 1; }
     }
-    Ok(())
+    let dir = programs_dir();
+    let mut dir_error = None;
+    if dir.exists() {
+        if let Err(e) = std::fs::remove_dir_all(&dir) {
+            dir_error = Some(format!("cannot remove {}: {e}", dir.display()));
+        }
+    }
+    let _ = removed;
+    match dir_error {
+        // a locked file (the running exe) is handled by the caller, which schedules it
+        Some(e) if !e.contains("os error 32") && !e.contains("being used") => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Desktop (including a OneDrive-redirected one and the public desktop) and Start Menu.
+pub fn shortcut_paths() -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let env = |k: &str| std::env::var_os(k).map(std::path::PathBuf::from);
+    if let Some(home) = env("USERPROFILE") {
+        out.push(home.join("Desktop").join("DET_VIEW.lnk"));
+    }
+    if let Some(od) = env("OneDrive") {
+        out.push(od.join("Desktop").join("DET_VIEW.lnk"));
+    }
+    if let Some(public) = env("PUBLIC") {
+        out.push(public.join("Desktop").join("DET_VIEW.lnk"));
+    }
+    if let Some(appdata) = env("APPDATA") {
+        out.push(appdata.join("Microsoft").join("Windows").join("Start Menu")
+            .join("Programs").join("DET_VIEW.lnk"));
+    }
+    out
+}
+
+/// Wait for this process to exit, then remove the install folder - without a batch file,
+/// which used to leave a console window complaining that it could not find itself.
+pub fn schedule_self_removal() -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let dir = programs_dir();
+    // The script lives OUTSIDE the folder it deletes and never deletes itself: a batch
+    // file that removes itself makes cmd print "The batch file cannot be found".
+    let bat = std::env::temp_dir().join("det_view_remove_install.cmd");
+    std::fs::write(&bat, format!(
+        "@echo off\r\ntimeout /t 2 /nobreak >nul\r\nrd /s /q \"{}\" >nul 2>&1\r\n",
+        dir.display())).map_err(|e| e.to_string())?;
+    std::process::Command::new("cmd")
+        .args(["/C", &bat.display().to_string()])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(windows)]
