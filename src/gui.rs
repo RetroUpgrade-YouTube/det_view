@@ -2206,7 +2206,7 @@ impl App {
                 Dlg::MoveTo(_) => "Move To...",
                 Dlg::Describe(_) => "Describe...",
                 Dlg::ConfirmDelete => "Delete",
-                Dlg::Notice(_) => "Lightbox",
+                Dlg::Notice(_) => "DET_VIEW",
                 Dlg::UpdateOffer(..) => "Update available",
                 Dlg::ConfirmUninstall => "Uninstall",
             };

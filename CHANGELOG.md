@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.27 - 2026-12-07
+
+### Fixed
+- Every plain message dialog was titled "Lightbox", left over from when it was first needed
+  there. It now says DET_VIEW, so an update offer, a rename refusal and a delete failure are not
+  labelled with the wrong feature.
+
+### Note
+- This release exists so 1.0.26's updater has something to find: install 1.0.26, then use
+  Tools > Check for updates to watch the download-and-swap path work end to end.
+
 ## 1.0.26 - 2026-12-07
 
 ### Added
