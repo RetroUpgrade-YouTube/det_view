@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.0.26 - 2026-12-07
+
+### Added
+- **Tools > Install on this PC** copies the program to
+  `%LOCALAPPDATA%\Programs\DET_VIEW` and creates a Desktop and a Start Menu shortcut. Per user, so
+  no administrator rights are needed, and the portable copy keeps working exactly as before.
+- **Tools > Uninstall** removes the shortcuts, the registry entries and that folder. If the running
+  copy *is* the installed one, the folder is removed a moment after the program exits, since
+  Windows will not let a program delete itself while it runs.
+- **Update check.** DET_VIEW asks GitHub once a day (background thread, nothing blocks) and shows a
+  dialog when a newer release exists: **Update now**, **Download page**, or Later. Update now
+  downloads the release zip, unpacks it, and swaps the files and restarts after the program exits.
+  Settings, cache and images are untouched. **Tools > Check for updates** asks immediately.
+- Uses the Windows HTTP stack (WinHTTP), so no TLS crate or runtime had to be added; verified
+  against the live API during development.
+
 ## 1.0.25 - 2026-12-07
 
 ### Fixed

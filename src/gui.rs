@@ -28,6 +28,8 @@ mod settings;
 #[path = "clipboard.rs"]
 mod clipboard;
 mod recycle;
+mod update;
+mod install;
 
 const THUMB_MAX: u32 = 512;
 
@@ -148,6 +150,9 @@ struct App {
     pending_rescan: bool,
     pending_scan: Option<PathBuf>,
     select_after_scan: Vec<PathBuf>,
+    update_offer: Option<String>,
+    update_rx: Option<std::sync::mpsc::Receiver<Result<update::Latest, String>>>,
+    update_checked: bool,
     dlg_buf: String,
     dlg_buf_focus: bool,
     dlg_for: Option<PathBuf>,
@@ -308,6 +313,9 @@ impl App {
             pending_rescan: false,
             pending_scan: None,
             select_after_scan: Vec::new(),
+            update_offer: None,
+            update_rx: None,
+            update_checked: false,
             dlg_buf: String::new(),
             dlg_buf_focus: false,
             dlg_for: None,
@@ -904,6 +912,43 @@ impl App {
             }
         }
         highest + 1
+    }
+
+    /// Ask GitHub for the newest release. \`announce\` also reports "up to date".
+    fn check_updates(&mut self, announce: bool) {
+        self.status = "checking for updates...".into();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(update::latest());
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(12)) {
+            Ok(Ok(latest)) => {
+                let current = env!("CARGO_PKG_VERSION");
+                if update::is_newer(&latest.tag, current) {
+                    self.update_offer = Some(latest.url.clone());
+                    self.dlg = Some(Dlg::UpdateOffer(latest.tag.clone(), latest.url.clone()));
+                    self.status = format!("update available: {}", latest.tag);
+                } else if announce {
+                    self.dlg = Some(Dlg::Notice(format!(
+                        "DET_VIEW {} is the newest version.", current)));
+                    self.status = "up to date".into();
+                } else {
+                    self.status = "up to date".into();
+                }
+            }
+            Ok(Err(e)) => {
+                if announce {
+                    self.dlg = Some(Dlg::Notice(format!("Could not check for updates: {e}")));
+                }
+                self.status = format!("update check failed: {e}");
+            }
+            Err(_) => {
+                if announce {
+                    self.dlg = Some(Dlg::Notice("The update check timed out.".into()));
+                }
+                self.status = "update check timed out".into();
+            }
+        }
     }
 
     fn step(&mut self, delta: i32) {
@@ -1810,6 +1855,7 @@ enum Act {
     Open, SlideShow, SlideShowRecursive,
     Cut, Copy, Paste, Delete, SelectAll,
     CopyTo, MoveTo, Rename, Describe, Props,
+    InstallOnPc, RemoveFromPc, CheckUpdates,
     NewFolder, Refresh, Thumb(u32), Options,
     Sheet, Gallery, Lightbox, Levels, Plugins, CacheStats,
     About, Exit, AutoRefresh, Associate, OpenFolder, Convert, Shortcuts, Cache, Transform,
@@ -1828,6 +1874,8 @@ enum Dlg {
     Describe(String),
     ConfirmDelete,
     Notice(String),
+    UpdateOffer(String, String), // tag, release page
+    ConfirmUninstall,
 }
 
 impl App {
@@ -1907,6 +1955,24 @@ impl App {
             Act::MoveTo => {
                 self.dlg_buf = self.root.display().to_string();
                 self.dlg = Some(Dlg::MoveTo(self.root.display().to_string()));
+            }
+            Act::InstallOnPc => {
+                match install::copy_to_programs().and_then(|d| install::make_shortcuts().map(|_| d)) {
+                    Ok(dir) => {
+                        self.dlg = Some(Dlg::Notice(format!(
+                            "Installed to {}\n\nShortcuts were created on the Desktop and in the \
+                             Start Menu. This portable copy keeps working as it is.",
+                            dir.display())));
+                    }
+                    Err(e) => self.dlg = Some(Dlg::Notice(format!("Installation failed: {e}"))),
+                }
+            }
+            Act::RemoveFromPc => {
+                self.dlg = Some(Dlg::ConfirmUninstall);
+                return;
+            }
+            Act::CheckUpdates => {
+                self.check_updates(true);
             }
             Act::Rename => {
                 if self.sel_paths().is_empty() && !self.thumbs.is_empty() {
@@ -2117,6 +2183,7 @@ impl App {
             let mut keep = true;
             let mut cancel = false;
             let mut commit = false;
+            let mut apply_update: Option<String> = None;
             // follow the selection while the dialog is open, but only when the name
             // field is not being typed in
             if matches!(d, Dlg::Rename(_)) && !self.dlg_buf_focus {
@@ -2140,11 +2207,38 @@ impl App {
                 Dlg::Describe(_) => "Describe...",
                 Dlg::ConfirmDelete => "Delete",
                 Dlg::Notice(_) => "Lightbox",
+                Dlg::UpdateOffer(..) => "Update available",
+                Dlg::ConfirmUninstall => "Uninstall",
             };
             egui::Window::new(title).collapsible(false).resizable(false).open(&mut keep).show(ctx, |ui| {
                 match &d {
                     Dlg::Notice(msg) => {
                         ui.label(msg.clone());
+                    }
+                    Dlg::ConfirmUninstall => {
+                        ui.label("Remove the installed copy of DET_VIEW?");
+                        ui.add_space(4.0);
+                        ui.label(format!("Folder: {}", install::programs_dir().display()));
+                        ui.label("The Desktop and Start Menu shortcuts are removed too.");
+                        ui.label("This running copy is not deleted while it is open.");
+                    }
+                    Dlg::UpdateOffer(tag, url) => {
+                        ui.label(format!("DET_VIEW {} is available - this is {}.",
+                            tag, env!("CARGO_PKG_VERSION")));
+                        ui.add_space(4.0);
+                        ui.label("Update now downloads the new build and restarts DET_VIEW.");
+                        ui.label("Your settings, cache and images are not touched.");
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Update now").clicked() {
+                                apply_update = Some(tag.clone());
+                                ui.close_menu();
+                            }
+                            if ui.button("Download page").clicked() {
+                                let _ = std::process::Command::new("cmd")
+                                    .args(["/C", "start", "", url]).spawn();
+                            }
+                        });
                     }
                     Dlg::ConfirmDelete => {
                         let n = self.sel_path().map(|p| p.file_name().unwrap_or_default().to_string_lossy().to_string()).unwrap_or_default();
@@ -2187,10 +2281,55 @@ impl App {
                 });
             });
             if cancel { keep = false; }
+            if let Some(tag) = apply_update.take() {
+                self.status = format!("downloading {}...", tag);
+                match update::stage_update(&tag) {
+                    Ok(script) => {
+                        use std::os::windows::process::CommandExt;
+                        // detach so the copy can happen after this process exits
+                        let _ = std::process::Command::new("cmd")
+                            .args(["/C", "start", "", &script.display().to_string()])
+                            .creation_flags(0x0800_0000)
+                            .spawn();
+                        self.dlg = None;
+                        std::process::exit(0);
+                    }
+                    Err(e) => {
+                        self.dlg = Some(Dlg::Notice(format!(
+                            "The update could not be prepared: {e}\n\nTry the Download page instead.")));
+                    }
+                }
+            }
             if commit {
                 let buf = self.dlg_buf.trim().to_string();
                 match d {
-                    Dlg::Props | Dlg::Transform => {}
+                    Dlg::Props | Dlg::Transform | Dlg::UpdateOffer(..) | Dlg::Notice(_) => {}
+                    Dlg::ConfirmUninstall => {
+                        let mut problems = Vec::new();
+                        if let Err(e) = install::remove_app() { problems.push(e); }
+                        if let Err(e) = install::uninstall() { problems.push(e); }
+                        // if we ARE the installed copy, the folder can only go after exit
+                        let here = std::env::current_exe().ok()
+                            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+                        let installed = install::programs_dir();
+                        if here.as_deref() == Some(installed.as_path()) {
+                            let bat = std::env::temp_dir().join("det_view_uninstall.cmd");
+                            let _ = std::fs::write(&bat, format!(
+                                "@echo off\r\ntimeout /t 2 /nobreak >nul\r\nrd /s /q \"{}\" >nul 2>&1\r\ndel \"%~f0\"\r\n",
+                                installed.display()));
+                            use std::os::windows::process::CommandExt;
+                            let _ = std::process::Command::new("cmd")
+                                .args(["/C", "start", "", &bat.display().to_string()])
+                                .creation_flags(0x0800_0000)
+                                .spawn();
+                            std::process::exit(0);
+                        }
+                        self.status = if problems.is_empty() {
+                            "uninstalled".into()
+                        } else {
+                            format!("uninstall: {}", problems.join("; "))
+                        };
+                    }
                     Dlg::Convert => { self.do_convert(); }
                     Dlg::OpenFolder(_) => {
                         let target = PathBuf::from(&buf);
@@ -2944,6 +3083,10 @@ impl App {
                 if ui.button("Lightbox").clicked() { act = Some(Act::Lightbox); ui.close_menu(); }
                 ui.separator();
                 if ui.button("Convert selection to...").clicked() { act = Some(Act::Convert); ui.close_menu(); }
+                if ui.button("Install on this PC...").clicked() { act = Some(Act::InstallOnPc); ui.close_menu(); }
+                if ui.button("Uninstall...").clicked() { act = Some(Act::RemoveFromPc); ui.close_menu(); }
+                ui.separator();
+                if ui.button("Check for updates").clicked() { act = Some(Act::CheckUpdates); ui.close_menu(); }
                 if ui.button("Associate image types with DET_VIEW...").clicked() { act = Some(Act::Associate); ui.close_menu(); }
             });
             // the decoder list is part of About now; cache lives under Tools
@@ -3000,6 +3143,33 @@ impl eframe::App for App {
                     if !hit {
                         self.sel_set.clear();
                         self.selected = None;
+                    }
+                }
+            }
+        }
+        // once a day, quietly ask GitHub; the answer becomes a popup the user can act on
+        if !self.update_checked {
+            self.update_checked = true;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let last: u64 = settings::load().get("last_update_check")
+                .and_then(|v| v.parse().ok()).unwrap_or(0);
+            if now.saturating_sub(last) > 86_400 {
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || { let _ = tx.send(update::latest()); });
+                self.update_rx = Some(rx);
+                let mut m = settings::load();
+                m.insert("last_update_check".to_string(), now.to_string());
+                settings::save(&m);
+            }
+        }
+        if let Some(rx) = &self.update_rx {
+            if let Ok(result) = rx.try_recv() {
+                self.update_rx = None;
+                if let Ok(latest) = result {
+                    if update::is_newer(&latest.tag, env!("CARGO_PKG_VERSION")) {
+                        self.update_offer = Some(latest.url.clone());
+                        self.dlg = Some(Dlg::UpdateOffer(latest.tag, latest.url));
                     }
                 }
             }

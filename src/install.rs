@@ -1,4 +1,4 @@
-// Registry registration for det_view - HKCU only, so it needs no admin.
+﻿// Registry registration for det_view - HKCU only, so it needs no admin.
 // The original's own strings name /Install, /setassoc and /uninstall; we implement the same three
 // switches with our own identity. Ground truth from this machine: the original registers one ProgID
 // per extension (HKCU\Software\Classes\.png default was "ACDSee.PNG"), so we mirror that shape as
@@ -214,3 +214,91 @@ pub fn hkcu_value(_key: &str, _name: Option<&str>) -> Result<Option<String>, Str
 pub fn set_assoc_all_auto(_dry: bool) -> Result<(), String> { Err("registry registration is Windows-only".into()) }
 #[cfg(not(windows))]
 pub fn uninstall() -> Result<(), String> { Err("registry registration is Windows-only".into()) }
+
+
+// ---------------------------------------------------------------------------
+// Optional per-user installation: the program is copied into
+// %LOCALAPPDATA%\Programs\DET_VIEW with Desktop and Start Menu shortcuts.
+// Nothing here needs administrator rights, and the portable copy is untouched.
+// ---------------------------------------------------------------------------
+
+pub fn programs_dir() -> std::path::PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("Programs").join("DET_VIEW")
+}
+
+pub fn app_installed() -> bool {
+    programs_dir().join("det_view-gui.exe").exists()
+}
+
+/// Copy the executables (and the manual when present) into the install folder.
+pub fn copy_to_programs() -> Result<std::path::PathBuf, String> {
+    let src = std::env::current_exe()
+        .map_err(|e| e.to_string())?
+        .parent()
+        .map(|p| p.to_path_buf())
+        .ok_or_else(|| "cannot locate the program folder".to_string())?;
+    let dst = programs_dir();
+    std::fs::create_dir_all(&dst).map_err(|e| format!("cannot create {}: {e}", dst.display()))?;
+    for name in ["det_view-gui.exe", "det_view.exe", "DET_VIEW-Manual.pdf"] {
+        let from = src.join(name);
+        if from.exists() {
+            std::fs::copy(&from, dst.join(name)).map_err(|e| format!("cannot copy {name}: {e}"))?;
+        }
+    }
+    Ok(dst)
+}
+
+/// Desktop and Start Menu shortcuts, made by the shell's own shortcut object.
+pub fn make_shortcuts() -> Result<(), String> {
+    let dir = programs_dir();
+    let target = dir.join("det_view-gui.exe");
+    let script = format!(
+        "$ws = New-Object -ComObject WScript.Shell; \
+         $desktop = [Environment]::GetFolderPath('Desktop'); \
+         $menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'DET_VIEW.lnk'; \
+         foreach ($p in @((Join-Path $desktop 'DET_VIEW.lnk'), $menu)) {{ \
+           $s = $ws.CreateShortcut($p); \
+           $s.TargetPath = '{}'; \
+           $s.WorkingDirectory = '{}'; \
+           $s.IconLocation = '{}'; \
+           $s.Description = 'DET_VIEW image browser'; \
+           $s.Save() }}",
+        target.display(), dir.display(), target.display());
+    run_hidden("powershell", &["-NoProfile", "-NonInteractive", "-Command", &script])
+}
+
+/// Remove the shortcuts and the installed folder. The running copy is untouched.
+pub fn remove_app() -> Result<(), String> {
+    let script = "$ws = New-Object -ComObject WScript.Shell; \
+        foreach ($p in @((Join-Path ([Environment]::GetFolderPath('Desktop')) 'DET_VIEW.lnk'), \
+                         (Join-Path ([Environment]::GetFolderPath('Programs')) 'DET_VIEW.lnk'))) {{ \
+          if (Test-Path $p) {{ Remove-Item $p -Force }} }}";
+    run_hidden("powershell", &["-NoProfile", "-NonInteractive", "-Command", script])?;
+    let dir = programs_dir();
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).map_err(|e| format!("cannot remove {}: {e}", dir.display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn run_hidden(exe: &str, args: &[&str]) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new(exe)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("cannot run {exe}: {e}"))?;
+    if out.status.success() { Ok(()) } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+#[cfg(not(windows))]
+fn run_hidden(_exe: &str, _args: &[&str]) -> Result<(), String> {
+    Err("installation is Windows only".to_string())
+}
