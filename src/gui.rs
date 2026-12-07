@@ -151,6 +151,7 @@ struct App {
     pending_scan: Option<PathBuf>,
     select_after_scan: Vec<PathBuf>,
     update_offer: Option<String>,
+    update_pending: Option<(String, String)>,
     update_rx: Option<std::sync::mpsc::Receiver<Result<update::Latest, String>>>,
     update_checked: bool,
     dlg_buf: String,
@@ -314,6 +315,7 @@ impl App {
             pending_scan: None,
             select_after_scan: Vec::new(),
             update_offer: None,
+            update_pending: None,
             update_rx: None,
             update_checked: false,
             dlg_buf: String::new(),
@@ -2242,6 +2244,9 @@ impl App {
                             settings::save(&m);
                         }
                         ui.add_space(6.0);
+                        if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            apply_update = Some(tag.clone());
+                        }
                         ui.horizontal(|ui| {
                             if ui.button("Update now").clicked() {
                                 apply_update = Some(tag.clone());
@@ -2287,11 +2292,13 @@ impl App {
                     }
                     _ => {}
                 }
-                ui.horizontal(|ui| {
-                    if ui.button("OK").clicked()
-                || ui.input(|i| i.key_pressed(egui::Key::Enter)) { commit = true; }
-                    if ui.button("Cancel").clicked() { cancel = true; }
-                });
+                if !matches!(d, Dlg::UpdateOffer(..)) {
+                    ui.horizontal(|ui| {
+                        if ui.button("OK").clicked()
+                    || ui.input(|i| i.key_pressed(egui::Key::Enter)) { commit = true; }
+                        if ui.button("Cancel").clicked() { cancel = true; }
+                    });
+                }
             });
             if cancel { keep = false; }
             if let Some(tag) = apply_update.take() {
@@ -3152,21 +3159,19 @@ impl eframe::App for App {
                 }
             }
         }
-        // once a day, quietly ask GitHub; the answer becomes a popup the user can act on
+        // Ask once per start: one background request costs nothing, and being told about a
+        // release the day after installing it is not what a user expects. The guard against
+        // repeating a popup is per version and per day, not a 24-hour mute.
         if !self.update_checked {
             self.update_checked = true;
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || { let _ = tx.send(update::latest()); });
+            self.update_rx = Some(rx);
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-            let last: u64 = settings::load().get("last_update_check")
-                .and_then(|v| v.parse().ok()).unwrap_or(0);
-            if now.saturating_sub(last) > 86_400 {
-                let (tx, rx) = std::sync::mpsc::channel();
-                std::thread::spawn(move || { let _ = tx.send(update::latest()); });
-                self.update_rx = Some(rx);
-                let mut m = settings::load();
-                m.insert("last_update_check".to_string(), now.to_string());
-                settings::save(&m);
-            }
+            let mut m = settings::load();
+            m.insert("last_update_check".to_string(), now.to_string());
+            settings::save(&m);
         }
         if let Some(rx) = &self.update_rx {
             if let Ok(result) = rx.try_recv() {
@@ -3174,11 +3179,29 @@ impl eframe::App for App {
                 if let Ok(latest) = result {
                     let skipped = settings::load().get("skipped_update")
                         .map(|v| v == latest.tag.as_str()).unwrap_or(false);
-                    if update::is_newer(&latest.tag, env!("CARGO_PKG_VERSION")) && !skipped {
+                    let day = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() / 86_400).unwrap_or(0);
+                    let notified = settings::load().get("notified_update").cloned().unwrap_or_default();
+                    let key = format!("{}:{}", latest.tag, day);
+                    if update::is_newer(&latest.tag, env!("CARGO_PKG_VERSION")) && !skipped
+                        && notified != key {
+                        let mut m = settings::load();
+                        m.insert("notified_update".to_string(), key);
+                        settings::save(&m);
                         self.update_offer = Some(latest.url.clone());
-                        self.dlg = Some(Dlg::UpdateOffer(latest.tag, latest.url));
+                        // never steal the keyboard from an open dialog
+                        if self.dlg.is_none() && self.inline_edit.is_none() {
+                            self.dlg = Some(Dlg::UpdateOffer(latest.tag.clone(), latest.url.clone()));
+                        } else {
+                            self.update_pending = Some((latest.tag.clone(), latest.url.clone()));
+                        }
                     }
                 }
+            }
+        }
+        if self.dlg.is_none() && self.inline_edit.is_none() {
+            if let Some((tag, url)) = self.update_pending.take() {
+                self.dlg = Some(Dlg::UpdateOffer(tag, url));
             }
         }
         if let Some(target) = self.pending_scan.take() {
@@ -3274,7 +3297,8 @@ impl eframe::App for App {
 
         // current folder in the title bar
         if self.title_for.as_ref() != Some(&self.root) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("DET_VIEW - {}", self.root.display())));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+            "DET_VIEW {} - {}", env!("CARGO_PKG_VERSION"), self.root.display())));
             self.title_for = Some(self.root.clone());
         }
         // make the toolbar read as controls: a visible face on every widget button

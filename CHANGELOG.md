@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.0.30 - 2026-12-07
+
+### Fixed
+- **The update check only ran once every 24 hours**, so a release published after the last check
+  was not mentioned until the next day - which is what happened when 1.0.29 came out an hour
+  after 1.0.28 was installed. DET_VIEW now asks on every start; a popup for the same version is
+  still shown at most once a day, and never while a dialog or the rename box is in use (it waits
+  until you are free).
+- **The version is in the title bar**, directly after the name: "DET_VIEW 1.0.30 - <folder>". A
+  separate line was overwriting the title every frame, so the earlier change never showed.
+- The update dialog no longer carries a redundant OK/Cancel row under its own buttons, and RETURN
+  now means "Update now".
+
 ## 1.0.29 - 2026-12-07
 
 ### Fixed
