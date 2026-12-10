@@ -155,6 +155,11 @@ struct App {
     update_pending: Option<(String, String)>,
     clip_image: Option<clipimg::ClipImage>,
     drives_view: bool,
+    pane_rect: Option<egui::Rect>,
+    last_fit: f32,
+    pending_scroll: egui::Vec2,
+    reselect_after_scan: Option<usize>,
+    visible_range: Option<(usize, usize)>,
     clip_seq: u32,
     clip_prompted: bool,
     update_rx: Option<std::sync::mpsc::Receiver<Result<update::Latest, String>>>,
@@ -325,6 +330,11 @@ impl App {
             update_pending: None,
             clip_image: None,
             drives_view: false,
+            pane_rect: None,
+            last_fit: 1.0,
+            pending_scroll: egui::Vec2::ZERO,
+            reselect_after_scan: None,
+            visible_range: None,
             clip_seq: 0,
             clip_prompted: false,
             update_rx: None,
@@ -465,13 +475,18 @@ impl App {
 
     fn dir_sig_set(&self) -> (usize, u64) { self.dir_sig }
 
-    /// Cheap fingerprint of the folder: entry count plus newest mtime.
+    /// Fingerprint of the folder: entry count, newest mtime AND a hash of the names.
+    /// A rename in Explorer changes neither of the first two, so it must be in the hash.
     fn dir_sig(&self) -> (usize, u64) {
+        use std::hash::{Hash, Hasher};
         let mut count = 0usize;
         let mut newest = 0u64;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
         if let Ok(rd) = std::fs::read_dir(&self.root) {
+            let mut names: Vec<String> = Vec::new();
             for e in rd.flatten() {
                 count += 1;
+                names.push(e.file_name().to_string_lossy().to_string());
                 if let Ok(m) = e.metadata() {
                     if let Ok(t) = m.modified() {
                         if let Ok(d) = t.duration_since(std::time::UNIX_EPOCH) {
@@ -480,8 +495,10 @@ impl App {
                     }
                 }
             }
+            names.sort();
+            for n in names { n.hash(&mut h); }
         }
-        (count, newest)
+        (count, h.finish() ^ newest)
     }
 
     /// Request a folder load. The work happens at the start of the next frame: doing it
@@ -570,9 +587,18 @@ impl App {
         }
         // the worker pool is finite: feed it the images nearest the current position
         // first, so the viewport fills before the far end of a 600-image folder
-        let centre = self.selected.unwrap_or(0);
+        // the viewport wins: whatever is on screen is decoded first, then the rows
+        // immediately around it, then the rest (Detlef: empty tiles while scrolling)
+        let (lo, hi) = self.visible_range.unwrap_or_else(|| {
+            let c = self.selected.unwrap_or(0);
+            (c, c)
+        });
+        let centre = (lo + hi) / 2;
         let mut jobs = jobs;
-        jobs.sort_by_key(|j: &Job| j.idx.abs_diff(centre));
+        jobs.sort_by_key(|j: &Job| {
+            let outside = if j.idx < lo { lo - j.idx } else if j.idx > hi { j.idx - hi } else { 0 };
+            (outside, j.idx.abs_diff(centre))
+        });
         self.dir_sig = self.dir_sig();
         self.loading = jobs.len();
         self.misses = jobs.len() - self.hits;
@@ -1003,6 +1029,19 @@ impl App {
             .collect()
     }
 
+    /// First number whose generated name is still free - counting only names this
+    /// template would produce, so "AAA###" starts at 001 even if 800_7995.NEF exists.
+    fn lightbox_next_free(&self, tmpl: &str) -> u32 {
+        for n in 1..100_000usize {
+            let name = lightbox::apply_template("", tmpl, n, 1);
+            let taken = self.thumbs.iter().any(|t| {
+                t.path.file_name().map(|f| f.to_string_lossy() == name).unwrap_or(false)
+            });
+            if !taken { return n as u32; }
+        }
+        1
+    }
+
     fn step(&mut self, delta: i32) {
         if self.thumbs.is_empty() {
             return;
@@ -1018,7 +1057,10 @@ impl App {
             self.preview_for = None;
             return;
         }
-        if self.fs_only_sel && !self.sel_set.is_empty() {
+        // only in full screen does next/prev walk the selection; in the grid it must
+        // walk the folder. With a clicked image the old check cycled one item - which
+        // made the arrow keys look dead (Detlef, three times)
+        if self.view_mode && self.fs_only_sel && self.sel_set.len() > 1 {
             let sel: Vec<usize> = self.sel_set.iter().copied().collect();
             let pos = sel.iter().position(|i| Some(*i) == self.selected).unwrap_or(0) as i32;
             let next = (pos + delta).rem_euclid(sel.len() as i32) as usize;
@@ -1212,6 +1254,7 @@ impl App {
         m.insert("show_labels".to_string(), (self.show_labels as u8).to_string());
         m.insert("show_system".to_string(), (self.show_system as u8).to_string());
         m.insert("empty_click_clears".to_string(), (self.empty_click_clears as u8).to_string());
+        m.insert("purge_on_exit".to_string(), (self.purge_on_exit as u8).to_string());
         m.insert("fit".to_string(), (self.fit as u8).to_string());
         m.insert("slide_secs".to_string(), format!("{:.1}", self.slide_secs));
         m.insert("sheet_cell".to_string(), self.sheet_cell.to_string());
@@ -1256,6 +1299,7 @@ impl App {
         if let Some(v) = num("show_labels") { self.show_labels = v == 1; }
         if let Some(v) = num("show_system") { self.show_system = v == 1; }
         if let Some(v) = num("empty_click_clears") { self.empty_click_clears = v == 1; }
+        if let Some(v) = num("purge_on_exit") { self.purge_on_exit = v == 1; }
         if let Some(v) = num("fit") { self.fit = v == 1; }
         if let Some(v) = m.get("slide_secs").and_then(|v| v.parse::<f32>().ok()) { self.slide_secs = v; }
         if let Some(v) = num("sheet_cell") { self.sheet_cell = v; }
@@ -1438,6 +1482,14 @@ impl App {
                             // keep the current image in sight when switching views
                             ui.scroll_to_rect(resp.rect, Some(egui::Align::Center));
                             self.scroll_to_sel = false;
+                        }
+                        // remember which tiles are actually on screen, so decoding can
+                        // follow the viewport instead of the selection (600 raw files)
+                        if let Some(pr) = self.pane_rect {
+                            if pr.intersects(resp.rect) {
+                                let (lo, hi) = self.visible_range.unwrap_or((*i, *i));
+                                self.visible_range = Some((lo.min(*i), hi.max(*i)));
+                            }
                         }
                         // a full-width hit box, so the band can find this row
                         self.tile_rects.push((*i, egui::Rect::from_min_max(
@@ -2206,10 +2258,16 @@ impl App {
     }
 
     /// Dialog windows: rename, copy/move to, describe, delete confirm, options.
+    /// Any window that must block the interface behind it.
+    fn any_modal(&self) -> bool {
+        self.dlg.is_some() || self.lb_open || self.show_about || self.show_options
+            || self.show_cache
+    }
+
     fn show_dialogs(&mut self, ctx: &egui::Context) {
         // Modality: a full-screen layer under the dialog eats every click, so the window
         // behind cannot be used while a dialog is open (Detlef: dialogs were not blocking).
-        if self.dlg.is_some() || self.lb_open {
+        if self.any_modal() {
             let screen = ctx.screen_rect();
             egui::Area::new(egui::Id::new("modal_dim"))
                 .order(egui::Order::Middle)
@@ -2358,7 +2416,7 @@ impl App {
                     }
                     Dlg::ConfirmDelete => {
                         let n = self.sel_path().map(|p| p.file_name().unwrap_or_default().to_string_lossy().to_string()).unwrap_or_default();
-                        ui.label(format!("Delete {} permanently?", n));
+                        ui.label(format!("Move {} file(s) to the Recycle Bin?", n));
                         ui.label(egui::RichText::new("(the original uses the recycle bin; this does not)").weak());
                     }
                     Dlg::CopyTo(_) | Dlg::MoveTo(_) => {
@@ -2448,6 +2506,7 @@ impl App {
                         match recycle::delete(&targets, true) {
                             Ok(()) => {
                                 self.status = format!("permanently deleted {} file(s)", targets.len());
+                                self.reselect_after_scan = self.selected;
                                 self.sel_set.clear();
                                 let root = self.root.clone();
                                 self.scan(root);
@@ -2497,6 +2556,7 @@ impl App {
                         match recycle::delete(&targets, false) {
                             Ok(()) => {
                                 self.status = format!("{} file(s) moved to the Recycle Bin", targets.len());
+                                self.reselect_after_scan = self.selected;
                                 self.sel_set.clear();
                                 let root = self.root.clone();
                                 self.scan(root);
@@ -2980,17 +3040,29 @@ impl App {
     fn show_about_window(&mut self, ctx: &egui::Context) {
         if !self.show_about { return; }
         let mut open = true;
+        let mut about_install = false;
+        let mut about_purge = false;
         egui::Window::new("About DET_VIEW").collapsible(false).resizable(false)
             .default_pos([260.0, 160.0]).open(&mut open).show(ctx, |ui| {
                 ui.heading(format!("DET_VIEW {}", env!("CARGO_PKG_VERSION")));
-                let where_from = if install::app_installed() {
-                    format!("Installed in {}", install::programs_dir().display())
+                if install::app_installed() {
+                    ui.label(egui::RichText::new(
+                        format!("Installed in {}", install::programs_dir().display())).small());
                 } else {
-                    "Portable folder - Tools > Install on this PC adds shortcuts".to_string()
-                };
-                ui.label(egui::RichText::new(where_from).small());
+                    ui.label(egui::RichText::new("Running as a portable folder").small());
+                    if ui.button("Install me").on_hover_text(
+                        "copy to %LOCALAPPDATA%\\Programs and add Desktop / Start Menu shortcuts").clicked() {
+                        about_install = true;
+                    }
+                }
                 ui.label("A fast image browser and viewer for Windows x64.");
                 ui.label(egui::RichText::new("MIT licensed - https://github.com/RetroUpgrade-YouTube/det_view").weak());
+                ui.horizontal(|ui| {
+                    if ui.button("Clear cache").on_hover_text("delete the thumbnail cache").clicked() {
+                        about_purge = true;
+                    }
+                    ui.label(egui::RichText::new(format!("{} files", self.thumbs.len())).weak());
+                });
                 ui.separator();
                 ui.label(egui::RichText::new("Decoders built in").strong());
                 ui.label("JPEG, PNG, GIF, BMP, TIFF, WebP, ICO, TGA, PCX, DIB, DCX, PSD, Utah RLE, WMF, EMF");
@@ -3007,6 +3079,16 @@ impl App {
                     if ui.button("Close").clicked() { self.show_about = false; }
                 });
             });
+        if about_purge {
+            let n = self.cache.purge();
+            self.status = format!("purged {} cached thumbnail(s)", n);
+        }
+        if about_install {
+            match install::copy_to_programs().and_then(|d| install::make_shortcuts().map(|_| d)) {
+                Ok(dir) => self.status = format!("installed to {}", dir.display()),
+                Err(e) => self.status = format!("install failed: {e}"),
+            }
+        }
         if !open { self.show_about = false; }
     }
 
@@ -3298,6 +3380,15 @@ impl eframe::App for App {
         // transform used to clear the thumbnail cache *after* the grid had painted,
         // and wgpu rejected the frame ("Texture ... has been destroyed"). Any work that
         // frees textures now happens here, before a single widget is drawn.
+        if let Some(idx) = self.reselect_after_scan.take() {
+            if self.thumbs.is_empty() {
+                self.view_mode = false;   // nothing left: leave full screen
+                self.selected = None;
+            } else {
+                self.selected = Some(idx.min(self.thumbs.len() - 1));
+                self.scroll_to_sel = true;
+            }
+        }
         if !self.select_after_scan.is_empty() {
             let want = std::mem::take(&mut self.select_after_scan);
             for (i, t) in self.thumbs.iter().enumerate() {
@@ -3311,8 +3402,9 @@ impl eframe::App for App {
             let released = ctx.input(|i| i.pointer.primary_released());
             if released && !self.press_dragged {
                 if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
+                    let in_pane = self.pane_rect.map(|r| r.contains(p)).unwrap_or(false);
                     let hit = self.tile_rects.iter().any(|(_, r)| r.contains(p));
-                    if !hit {
+                    if in_pane && !hit {
                         self.sel_set.clear();
                         self.selected = None;
                     }
@@ -3594,7 +3686,7 @@ impl eframe::App for App {
             let mut moves: Vec<(usize, usize)> = Vec::new();
             let rows: Vec<(String, Option<egui::TextureHandle>)> = self.lb_order.iter().map(|n| (n.clone(), self.thumbs.iter().find(|t| t.path.file_name().map(|f| f.to_string_lossy() == *n).unwrap_or(false)).and_then(|t| t.tex.clone()))).collect();
             let mut tmpl = self.lb_template.clone();
-        let mut start = if self.rename_start > 1 { self.rename_start } else { self.next_free_start() };
+        let mut start = if self.rename_start > 1 { self.rename_start } else { self.lightbox_next_free(&tmpl) };
             let mut open = true;
             let mut ok_click = false;
             let mut close_now = false;
@@ -3608,8 +3700,8 @@ impl eframe::App for App {
                     // defaults to the next free number so an existing series is continued
                     ui.add(egui::DragValue::new(&mut start).clamp_range(0..=999999));
                     if ui.small_button("next free").on_hover_text(
-                        "continue after the highest number already in this folder").clicked() {
-                        start = self.next_free_start();
+                        "first number whose generated name does not exist yet").clicked() {
+                        start = self.lightbox_next_free(&tmpl);
                     }
                 });
                 ui.label(egui::RichText::new("# = position number (run width = zero padding), * = original name, \\ escapes").weak());
@@ -3745,6 +3837,17 @@ impl eframe::App for App {
 
         let nav_raw = |k: egui::Key| Self::raw_key(ctx, k, false);
         // HOME / END: first / last image, as in Explorer
+        // CTRL+Numpad0 fits, CTRL+ALT+Numpad0 is 1:1 (Photoshop's chords)
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Num0)) {
+            if ctx.input(|i| i.modifiers.alt) {
+                let fit = self.last_fit.max(0.0001);
+                self.pv_zoom = (1.0 / fit).clamp(0.1, 12.0);
+                self.status = "100%".into();
+            } else {
+                self.pv_zoom = 1.0;
+                self.status = "fit to window".into();
+            }
+        }
         if !typing && nav_raw(egui::Key::Home) {
             if !self.thumbs.is_empty() {
                 self.sel_set.clear();
@@ -3770,7 +3873,16 @@ impl eframe::App for App {
                 None => { self.drives_view = true; self.status = "This PC".into(); }
             }
         }
-        if !typing && (nav_raw(egui::Key::ArrowRight) || ctx.input(|i| i.key_pressed(egui::Key::ArrowDown))) {
+        // zoomed in: the cursor keys move the picture, not the selection
+        let panning = self.view_mode && self.pv_zoom > 1.05;
+        if panning {
+            let step = 60.0;
+            if nav_raw(egui::Key::ArrowLeft) { self.pending_scroll.x += step; }
+            if nav_raw(egui::Key::ArrowRight) { self.pending_scroll.x -= step; }
+            if nav_raw(egui::Key::ArrowUp) { self.pending_scroll.y += step; }
+            if nav_raw(egui::Key::ArrowDown) { self.pending_scroll.y -= step; }
+        }
+        if !panning && !typing && (nav_raw(egui::Key::ArrowRight) || ctx.input(|i| i.key_pressed(egui::Key::ArrowDown))) {
             let shift = ctx.input(|i| i.modifiers.shift);
             let from = self.sel_anchor.or(self.selected);
             self.step(1);
@@ -3788,7 +3900,7 @@ impl eframe::App for App {
             }
             self.last_advance = Instant::now();
         }
-        if !typing && (nav_raw(egui::Key::ArrowLeft) || ctx.input(|i| i.key_pressed(egui::Key::ArrowUp))) {
+        if !panning && !typing && (nav_raw(egui::Key::ArrowLeft) || ctx.input(|i| i.key_pressed(egui::Key::ArrowUp))) {
             let shift = ctx.input(|i| i.modifiers.shift);
             let from = self.sel_anchor.or(self.selected);
             self.step(-1);
@@ -4137,7 +4249,17 @@ impl eframe::App for App {
                     let resp = ui.add(egui::TextEdit::singleline(&mut self.path_edit)
                         .desired_width(420.0)
                         .hint_text("type a folder and press RETURN"));
-                    if self.focus_path { resp.request_focus(); self.focus_path = false; }
+                    if self.focus_path {
+                        resp.request_focus();
+                        if let Some(mut st) = egui::text_edit::TextEditState::load(ui.ctx(), resp.id) {
+                            let end = self.path_edit.chars().count();
+                            st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(0),
+                                egui::text::CCursor::new(end))));
+                            st.store(ui.ctx(), resp.id);
+                        }
+                        self.focus_path = false;
+                    }
                     if resp.lost_focus() {
                         self.path_editing = false; // click elsewhere ends editing
                     }
@@ -4184,8 +4306,13 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 let show_label = if self.slideshow { "■ stop show" } else { "▶ slideshow" };
                 if ui.selectable_label(self.slideshow, show_label).clicked() {
-                    self.slideshow = !self.slideshow;
-                    self.last_advance = Instant::now();
+                    if self.slideshow {
+                        self.slideshow = false;
+                        self.full_screen = false;
+                        self.view_mode = false;
+                    } else {
+                        self.apply_act(Act::SlideShow, ui.ctx());
+                    }
                 }
                 if ui.button("transform").on_hover_text("rotate and mirror (Ctrl+J)").clicked() {
                     self.tf_ops = [false; 5];
@@ -4402,6 +4529,7 @@ impl eframe::App for App {
                             let fit = (avail.x / dims.0.max(1) as f32)
                                 .min(avail.y / dims.1.max(1) as f32)
                                 .min(1.0);
+                            self.last_fit = fit.max(0.0001);
                             let size = egui::vec2(
                                 (dims.0 as f32 * fit * self.pv_zoom).max(1.0),
                                 (dims.1 as f32 * fit * self.pv_zoom).max(1.0),
@@ -4411,7 +4539,11 @@ impl eframe::App for App {
                                 egui::ScrollArea::both().auto_shrink([false, false])
                                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                                     .show(ui, |ui| {
-                                        ui.image((tex.id(), size));
+                                        let r = ui.image((tex.id(), size));
+                                        // zoomed in: drag moves the picture, like every viewer
+                                        if r.dragged() { ui.scroll_with_delta(-r.drag_delta()); }
+                                        let d = std::mem::take(&mut self.pending_scroll);
+                                        if d != egui::Vec2::ZERO { ui.scroll_with_delta(d); }
                                     });
                             } else {
                                 ui.image((tex.id(), size));
@@ -4501,6 +4633,7 @@ impl eframe::App for App {
             let tile_h = if self.show_labels { cell + cp * 3.4 + 10.0 } else { cell };
             self.tile_rects.clear();
             let pane_rect = ui.available_rect_before_wrap();
+            self.pane_rect = Some(pane_rect);
             let bg_resp = ui.interact(pane_rect, egui::Id::new("pane_bg"), egui::Sense::click_and_drag());
             // Marquee and empty-click are driven from the pointer directly: relying on the
             // scroll area to pass clicks through never worked (Detlef: "nothing happens").
@@ -4512,7 +4645,10 @@ impl eframe::App for App {
                 i.pointer.primary_released(),
                 i.pointer.interact_pos()));
             if pressed {
-                self.press_pos = pos;
+                // the vertical scrollbar lives in the last ~18 px: dragging it must never
+                // start a selection box (Detlef)
+                let on_scrollbar = pos.map(|p| p.x > pane_rect.max.x - 18.0).unwrap_or(false);
+                self.press_pos = if on_scrollbar { None } else { pos };
                 self.press_dragged = false;
                 // a click in the folder view ends address-bar editing (Explorer does this)
                 self.path_editing = false;
@@ -4580,6 +4716,12 @@ impl eframe::App for App {
                         // uniform cells keep the rows aligned regardless of aspect ratio
                         let (rect, resp) = ui.allocate_exact_size(egui::vec2(cell, tile_h), egui::Sense::click());
                         self.tile_rects.push((i, rect));
+                        if let Some(pr) = self.pane_rect {
+                            if pr.intersects(rect) {
+                                let (lo, hi) = self.visible_range.unwrap_or((i, i));
+                                self.visible_range = Some((lo.min(i), hi.max(i)));
+                            }
+                        }
                         // tiles follow the theme: black blocks look heavy in the light
                         // theme, so light theme gets light grey tiles (see README wishlist)
                         let dark_tiles = self.dark_ui;

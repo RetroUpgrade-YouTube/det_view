@@ -27,6 +27,7 @@ pub fn has_image() -> bool {
     const CF_HDROP: u32 = 15;
     unsafe {
         IsClipboardFormatAvailable(CF_HDROP) == 0
+            && IsClipboardFormatAvailable(2) == 0
             && (IsClipboardFormatAvailable(CF_DIB) != 0
                 || IsClipboardFormatAvailable(CF_DIBV5) != 0
                 || IsClipboardFormatAvailable(register_png()) != 0)
@@ -78,6 +79,11 @@ pub fn read_image() -> Option<ClipImage> {
                     GlobalUnlock(h);
                 }
             }
+        }
+
+        // 1b) Print Screen publishes CF_BITMAP only, not a DIB
+        if out.is_none() && IsClipboardFormatAvailable(2) != 0 {
+            out = read_bitmap();
         }
 
         // 2) otherwise decode the DIB ourselves (24 or 32 bpp, uncompressed)
@@ -203,3 +209,54 @@ pub fn dib_debug() -> String {
         msg
     }
 }
+
+
+/// CF_BITMAP (what the Print key leaves behind) converted through GetDIBits.
+#[cfg(windows)]
+fn read_bitmap() -> Option<ClipImage> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, DeleteDC, GetDIBits, GetObjectW, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
+        BI_RGB, DIB_RGB_COLORS,
+    };
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 { return None; }
+        let mut out = None;
+        let hb = GetClipboardData(2);
+        if !hb.is_null() {
+            let mut bm: BITMAP = std::mem::zeroed();
+            let got = GetObjectW(hb, std::mem::size_of::<BITMAP>() as i32,
+                                 &mut bm as *mut _ as *mut _);
+            if got != 0 && bm.bmWidth > 0 && bm.bmHeight > 0 {
+                let (w, h) = (bm.bmWidth as u32, bm.bmHeight as u32);
+                let dc = CreateCompatibleDC(std::ptr::null_mut());
+                if !dc.is_null() {
+                    let mut bmi: BITMAPINFO = std::mem::zeroed();
+                    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                    bmi.bmiHeader.biWidth = w as i32;
+                    bmi.bmiHeader.biHeight = -(h as i32); // top-down rows
+                    bmi.bmiHeader.biPlanes = 1;
+                    bmi.bmiHeader.biBitCount = 32;
+                    bmi.bmiHeader.biCompression = BI_RGB;
+                    let mut buf = vec![0u8; (w * h * 4) as usize];
+                    let lines = GetDIBits(dc, hb as _, 0, h, buf.as_mut_ptr() as *mut _,
+                                          &mut bmi, DIB_RGB_COLORS);
+                    if lines != 0 {
+                        let mut rgba = buf;
+                        for px in rgba.chunks_exact_mut(4) {
+                            px.swap(0, 2);          // BGRA -> RGBA
+                            if px[3] == 0 { px[3] = 255; }
+                        }
+                        out = Some(ClipImage { width: w, height: h, rgba });
+                    }
+                    DeleteDC(dc);
+                }
+            }
+        }
+        CloseClipboard();
+        out
+    }
+}
+
+#[cfg(not(windows))]
+fn read_bitmap() -> Option<ClipImage> { None }

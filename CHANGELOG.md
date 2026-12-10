@@ -1,5 +1,37 @@
 # Changelog
 
+## 1.0.33 - 2026-12-10
+
+### Fixed
+- **Arrow-key navigation, at last.** `step()` had a branch that cycled inside the current
+  selection, guarded by a flag that was initialised true and never changed. After clicking an
+  image, "next" moved to the same image forever - which is why the keys appeared dead. The branch
+  now applies only in full screen with a real multi-selection. Verified by clicking a thumbnail,
+  posting three RIGHT presses and capturing the window before and after.
+- **Every dialog is modal**, including About, Options and Cache, and clicking behind one no longer
+  reaches the images.
+- **Toolbar buttons no longer clear the selection**: the empty-space deselector only fires inside
+  the picture pane (it was firing on toolbar and scrollbar clicks).
+- **The scrollbar no longer draws a selection box**: a press in the last 18 px starts no marquee.
+- **Renames made in Explorer refresh the view.** The folder fingerprint was entry count plus
+  newest mtime, and a rename changes neither; it now hashes the names.
+- **Delete wording**: DEL asks about the Recycle Bin instead of saying "permanently".
+- **Purge cache on exit is remembered.**
+- **Slideshow actually enters full screen**; the toolbar button only flipped a flag.
+- **Lightbox "next free"** counts only the names its own template produces, so `AAA###` starts at
+  001 even when unrelated `800_7995.NEF` files exist.
+- **Deleting in full screen** stays there on the next image, and leaves when the folder is empty.
+
+### Added
+- **Print Screen support** in the clipboard watch: the Print key leaves `CF_BITMAP`, not a DIB,
+  so that path is decoded through `GetDIBits` (verified: 240x160 -> PNG).
+- **Panning when zoomed**: drag with the left button, or use the cursor keys; arrows step images
+  only when the picture is not zoomed in.
+- **Photoshop's zoom chords**: CTRL+Numpad0 fits, CTRL+ALT+Numpad0 is 1:1.
+- **Viewport-first thumbnail decoding**: jobs are ordered by whether they are on screen, then
+  outwards, instead of by distance from the selected image.
+- **About**: "Install me" when running portable, and "Clear cache".
+
 ## 1.0.32 - 2026-12-07
 
 ### Added
