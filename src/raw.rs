@@ -31,14 +31,25 @@ pub fn find_dcraw() -> Option<std::path::PathBuf> {
     None
 }
 
+/// dcraw is a console program; a console program started from the GUI would open a window of
+/// its own for as long as the decode runs.
+#[cfg(windows)]
+fn no_console_window(cmd: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn no_console_window(_cmd: &mut std::process::Command) {}
+
 fn via_dcraw(dcraw: &std::path::Path, file: &std::path::Path) -> Result<image::DynamicImage, String> {
     // -c to stdout, -T TIFF (16 bit where the camera has it), -w camera white balance,
     // -q 3 best interpolation. Same flags people use by hand.
-    let out = std::process::Command::new(dcraw)
-        .arg("-c").arg("-T").arg("-w").arg("-q").arg("3")
-        .arg(file)
-        .output()
-        .map_err(|e| format!("dcraw: {e}"))?;
+    let mut cmd = std::process::Command::new(dcraw);
+    cmd.arg("-c").arg("-T").arg("-w").arg("-q").arg("3").arg(file);
+    no_console_window(&mut cmd);
+    let out = cmd.output().map_err(|e| format!("dcraw: {e}"))?;
     if !out.status.success() {
         let msg = String::from_utf8_lossy(&out.stderr);
         return Err(format!("dcraw exited {:?}: {}", out.status.code(), msg.trim()));

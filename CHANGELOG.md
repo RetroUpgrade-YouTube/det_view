@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.0.34 - 2026-12-21
+
+### Fixed
+- **No console window behind the viewer.** The window was built as a console program, so
+  Windows opened a black console window together with it and kept that window alive for as long
+  as the viewer ran. It is a real GUI program now: started from Explorer, from the shortcut or
+  from a file association, there is only the viewer window. A terminal that started it still
+  receives the diagnostics, `--verbose` included, because the app borrows its parent console
+  when there is one and stays silent when there is not.
+- **Helper programs no longer flash a console of their own.** A console program started from a
+  GUI process is given a fresh console window unless it is told otherwise, so registering file
+  associations, unpacking an update and running `dcraw.exe` now all ask for CREATE_NO_WINDOW.
+
 ## 1.0.33 - 2026-12-10
 
 ### Fixed

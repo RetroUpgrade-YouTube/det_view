@@ -1,3 +1,8 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+// The window is a GUI program, not a console program. Without the attribute above Windows
+// gives it an owner console window, and that is the black box that used to sit behind the
+// viewer. det_view.exe (the command line tool) stays a console program on purpose.
+
 use eframe::egui;
 use rayon::prelude::*;
 use std::path::PathBuf;
@@ -31,6 +36,45 @@ mod recycle;
 mod update;
 mod clipimg;
 mod install;
+
+// Diagnostics from a GUI program: the window has no console of its own (see the
+// windows_subsystem attribute at the top of this file), so stderr is normally not attached
+// and eprintln! would panic on the missing handle. elog! prints when a console IS attached -
+// a terminal that started us, see attach_parent_console - and drops the line otherwise.
+macro_rules! elog {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
+/// Borrow the terminal that started us. A GUI-subsystem process gets no console of its own,
+/// so `det_view-gui.exe --verbose` typed into cmd would otherwise lose its output.
+#[cfg(windows)]
+fn attach_parent_console() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(process_id: u32) -> i32;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+    unsafe { AttachConsole(ATTACH_PARENT_PROCESS); }
+}
+
+#[cfg(not(windows))]
+fn attach_parent_console() {}
+
+/// Start a helper process without flashing a console window: a console program launched from
+/// a GUI process is given a fresh console unless it is told not to have one.
+#[cfg(windows)]
+fn hidden(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+#[cfg(not(windows))]
+fn hidden(cmd: &mut std::process::Command) -> &mut std::process::Command { cmd }
 
 const THUMB_MAX: u32 = 512;
 
@@ -754,7 +798,7 @@ impl App {
         }
         if want.is_empty() { return; }
         if self.verbose {
-            eprintln!("[det_view] prefetching {} image(s) around #{}", want.len(), centre + 1);
+            elog!("[det_view] prefetching {} image(s) around #{}", want.len(), centre + 1);
         }
         let (tx, rx) = channel();
         self.prefetch_rx = Some(rx);
@@ -779,7 +823,7 @@ impl App {
             while let Ok(m) = rx.try_recv() { msgs.push(m); }
         }
         if msgs.is_empty() { return; }
-        if self.verbose { eprintln!("[det_view] prefetch ready: {} image(s) cached", msgs.len()); }
+        if self.verbose { elog!("[det_view] prefetch ready: {} image(s) cached", msgs.len()); }
         for (k, ci, dims) in msgs {
             self.prefetch_inflight.remove(&k);
             let tex = ctx.load_texture(
@@ -2242,14 +2286,14 @@ impl App {
                 let mut ok = 0usize;
                 for ext in ["jpg", "jpeg", "png", "gif", "bmp", "tif", "tiff", "webp"] {
                     let key = format!("HKCU\\Software\\Classes\\.{}", ext);
-                    let a = std::process::Command::new("reg")
+                    let a = hidden(&mut std::process::Command::new("reg"))
                         .args(["add", &key, "/ve", "/d", "DET_VIEW.image", "/f"]).status();
                     if a.map(|s| s.success()).unwrap_or(false) { ok += 1; }
                 }
-                let _ = std::process::Command::new("reg")
+                let _ = hidden(&mut std::process::Command::new("reg"))
                     .args(["add", "HKCU\\Software\\Classes\\DET_VIEW.image", "/ve", "/d", "DET_VIEW image", "/f"]).status();
                 let cmd = format!("\"{}\" --fullscreen \"%1\"", exe);
-                let _ = std::process::Command::new("reg")
+                let _ = hidden(&mut std::process::Command::new("reg"))
                     .args(["add", "HKCU\\Software\\Classes\\DET_VIEW.image\\shell\\open\\command", "/ve", "/d", &cmd, "/f"]).status();
                 self.status = format!("associated {} image types -> open full screen (undo: delete HKCU\\Software\\Classes\\DET_VIEW.image)", ok);
             }
@@ -2409,7 +2453,7 @@ impl App {
                                 ui.close_menu();
                             }
                             if ui.button("Download page").clicked() {
-                                let _ = std::process::Command::new("cmd")
+                                let _ = hidden(&mut std::process::Command::new("cmd"))
                                     .args(["/C", "start", "", url]).spawn();
                             }
                         });
@@ -3359,7 +3403,7 @@ impl Drop for App {
     fn drop(&mut self) {
         if self.purge_on_exit {
             let n = self.cache.purge();
-            eprintln!("purged {} cached thumbnails", n);
+            elog!("purged {} cached thumbnails", n);
         }
     }
 }
@@ -5060,7 +5104,7 @@ fn show_error_dialog(title: &str, body: &str) {
 
 #[cfg(not(windows))]
 fn show_error_dialog(title: &str, body: &str) {
-    eprintln!("{title}: {body}");
+    elog!("{title}: {body}");
 }
 
 fn run_with(renderer: eframe::Renderer, vb: egui::ViewportBuilder) -> eframe::Result<()> {
@@ -5172,6 +5216,7 @@ fn chrono_like_now() -> String {
 }
 
 fn main() -> eframe::Result<()> {
+    attach_parent_console();
     install_crash_log();
     #[cfg(windows)]
     paste_watcher();
@@ -5198,7 +5243,7 @@ fn main() -> eframe::Result<()> {
     let force_glow = std::env::args().any(|a| a == "--glow");
     let prefer_glow = !want_wgpu && (force_glow || software_gl_beside_exe());
     if std::env::args().any(|a| a == "--verbose") {
-        eprintln!(
+        elog!(
             "det_view {} - preferring {}, software OpenGL beside exe: {}",
             env!("CARGO_PKG_VERSION"),
             if prefer_glow { "OpenGL" } else { "DirectX (wgpu)" },
@@ -5211,7 +5256,7 @@ fn main() -> eframe::Result<()> {
     match run_with(first, vb.clone()) {
         Ok(()) => Ok(()),
         Err(e) => {
-            eprintln!("{:?} backend unavailable ({e}), retrying with {:?}", first, second);
+            elog!("{:?} backend unavailable ({e}), retrying with {:?}", first, second);
             match run_with(second, vb) {
                 Ok(()) => Ok(()),
                 Err(e2) => {
@@ -5227,7 +5272,7 @@ fn main() -> eframe::Result<()> {
                          software-renderer download, which ships a software OpenGL beside\
                          the exe, or place a Mesa opengl32.dll in this folder."
                     );
-                    eprintln!("{msg}");
+                    elog!("{msg}");
                     show_error_dialog("DET_VIEW - no graphics device", &msg);
                     Ok(())
                 }

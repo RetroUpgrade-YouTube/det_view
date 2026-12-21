@@ -181,10 +181,15 @@ pub fn stage_update(tag: &str) -> Result<std::path::PathBuf, String> {
     std::fs::write(&zip, &bytes).map_err(|e| format!("cannot save the download: {e}"))?;
 
     // Expand-Archive keeps us out of zip parsing; it ships with Windows.
+    // CREATE_NO_WINDOW: the window is a GUI program, so powershell would otherwise open a
+    // console of its own and flash it in front of the viewer.
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let out = std::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command",
                &format!("Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
                         zip.display(), tmp.join("new").display())])
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("cannot unpack: {e}"))?;
     if !out.status.success() {
