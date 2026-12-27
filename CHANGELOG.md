@@ -1,5 +1,51 @@
 # Changelog
 
+## 1.0.35 - 2026-12-27
+
+### Fixed
+- **Dragging pictures out of the window.** A drag that starts on a thumbnail is now a real
+  shell drag (an OLE drag source built from the files), so it can be dropped on Explorer, the
+  desktop or Photoshop. The rubber band starts on empty space only - that was the whole
+  problem: every drag began a selection box, so nothing could ever leave the window.
+- **The selection box no longer moves the view.** egui scrolls a scroll area while it is
+  dragged, which moved the whole grid during a band drag; the view now only follows the
+  pointer when it reaches the top or bottom edge of the pane.
+- **UP and DOWN move by a whole row** in the thumbnail grid instead of moving the selection
+  sideways.
+- **Going up a folder keeps the folder you came from highlighted** in the pane, and scrolls it
+  into view - the behaviour Windows' own tree has.
+- **The empty-space context menu works.** Its actions were collected into a variable that had
+  already been applied, so New Folder / Select all / Refresh did nothing. Paste joined them.
+- **Folder captions are no longer clipped** where a g, j or p hangs below the baseline.
+- **The tool buttons keep the selection.** Contact sheet, HTML gallery, lightbox, transform and
+  conversion now capture the selection when they are pressed and only fall back to the whole
+  folder when nothing is selected.
+- **The slide show starts.** The button only set the full-screen flag, and the click that
+  started the show was read as "stop the show" on its first frame.
+- **The slide show stops after the last image** instead of starting over.
+- **Image properties opens for RAW files and stays open.** The dialog followed the live
+  selection, so any click that cleared it closed the dialog, and its buttons only worked after
+  another action had run.
+- **Lightbox is in the right-click menu**, under Transform.
+- **Rename series accepts any start number.** It was forced to the first free number, so a
+  folder of 1230 images could not start below 10000. Target names that already exist are red.
+- **Cancel works on a contact sheet of hundreds of images**: the flag was only checked between
+  sheets, and a sheet was every image.
+- **The toolbar and About agree on the file count** - one of them counted cache hits.
+- **Dates read 08.09.2023 18:08**, as in ACDSee and Explorer.
+
+### Added
+- **Status bar** under the grid: total files and size, the selection, and for one image its
+  size, date, name, pixels and format. Transient messages moved to the end of it.
+- **Full screen status bar** on B, remembered between runs.
+- **Full screen right-click menu**: delete to the Recycle Bin, delete permanently, the status
+  bar switch and exit full screen.
+- **Random slide show** in both context menus.
+- **Browse...** in the conversion dialog, using the shell's own folder picker.
+- **External editor.** EDIT... sends the selected files to the program chosen in the new
+  Options - Editor tab.
+- **Options - Display** has a real switch for keeping the thumbnail cache on disk.
+
 ## 1.0.34 - 2026-12-21
 
 ### Fixed

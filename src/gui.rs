@@ -36,6 +36,8 @@ mod recycle;
 mod update;
 mod clipimg;
 mod install;
+mod dragout;
+mod pickdir;
 
 // Diagnostics from a GUI program: the window has no console of its own (see the
 // windows_subsystem attribute at the top of this file), so stderr is normally not attached
@@ -258,6 +260,32 @@ struct App {
     rename_start: u32,
     full_screen: bool,
     full_screen_applied: bool,
+    /// Which tile the mouse went down on. A drag that starts on a picture is a drag to
+    /// another program, not a selection box (Detlef: the rubber band ate every drag).
+    press_tile: Option<usize>,
+    /// Tile rectangles as they were at the end of the previous frame: the press happens
+    /// before this frame has drawn anything, so the current ones are not known yet.
+    prev_tile_rects: Vec<(usize, egui::Rect)>,
+    /// Columns the grid is currently laid out in, so UP and DOWN can move by a row.
+    grid_cols: usize,
+    /// The folder we came out of, so going up leaves it selected in the pane (Detlef).
+    mark_dir: Option<PathBuf>,
+    mark_dir_scroll: bool,
+    /// Full screen status bar: B toggles it and the choice is remembred.
+    fs_status: bool,
+    /// External editor, Options > Editor (wishlist).
+    editor_cmd: String,
+    /// Programs found in the folder the user picked for the editor.
+    editor_pick: Vec<PathBuf>,
+    /// Slideshow cross fade in seconds; 0 is off.
+    fade_secs: f32,
+    fade_prev: Option<(PathBuf, Instant)>,
+    /// Random order for the slide show (wishlist).
+    random_slides: bool,
+    /// The files a tool (sheet, gallery, lightbox, transform, convert) was opened for.
+    /// Captured at the click, so nothing that happens while the dialog is open can change
+    /// which images the tool works on (Detlef: the buttons dropped the selection).
+    tool_files: Vec<PathBuf>,
 }
 
 impl App {
@@ -432,6 +460,18 @@ impl App {
             rename_start: 1,
             full_screen: false,
             full_screen_applied: false,
+            press_tile: None,
+            prev_tile_rects: Vec::new(),
+            grid_cols: 1,
+            mark_dir: None,
+            mark_dir_scroll: false,
+            fs_status: false,
+            editor_cmd: String::new(),
+            editor_pick: Vec::new(),
+            fade_secs: 0.35,
+            fade_prev: None,
+            random_slides: false,
+            tool_files: Vec::new(),
         };
         // optional starting adjustments, so a preset can be launched and inspected
         for (flag, slot) in [
@@ -560,6 +600,7 @@ impl App {
         self.exif_cache.clear();
         // a new folder starts with nothing selected (Detlef)
         self.sel_set.clear();
+        self.tool_files.clear();
         self.list_anchor = None;
         self.selected = None;
         self.hits = 0;
@@ -1124,6 +1165,41 @@ impl App {
         self.selected = Some(next as usize);
     }
 
+    /// UP / DOWN move by a whole row in the thumbnail grid; in the list and in full
+    /// screen they are the same one-item step as LEFT and RIGHT (Detlef: UP moved the
+    /// selection sideways).
+    fn step_rows(&mut self, rows: i32) {
+        if self.view_mode || self.view_list {
+            self.step(rows);
+        } else {
+            let cols = self.grid_cols.max(1) as i32;
+            self.step(rows * cols);
+        }
+    }
+
+    /// One cursor move plus the modifier bookkeeping (SHIFT extends, CTRL adds).
+    fn nav_move(&mut self, ctx: &egui::Context, rows: Option<i32>, cols: i32) {
+        let shift = ctx.input(|i| i.modifiers.shift);
+        let from = self.sel_anchor.or(self.selected);
+        match rows {
+            Some(r) => self.step_rows(r),
+            None => self.step(cols),
+        }
+        if shift {
+            if let (Some(a), Some(b)) = (from, self.selected) {
+                // keep the anchor fixed and rebuild the range in VISUAL order
+                self.select_visual_range(a, b);
+                self.sel_anchor = Some(a);
+            }
+        } else if ctx.input(|i| i.modifiers.command) {
+            // CTRL: keep what was selected and add the item the cursor lands on
+            if let Some(b) = self.selected { self.sel_set.insert(b); }
+        } else {
+            self.sel_anchor = self.selected;
+        }
+        self.last_advance = Instant::now();
+    }
+
     /// Select the visual span between two items (list view) or the index span (grid).
     fn select_visual_range(&mut self, a: usize, b: usize) {
         if self.view_list && !self.list_order.is_empty() {
@@ -1201,6 +1277,22 @@ impl App {
         }
     }
 
+    /// Capture the files a tool should work on: the selection, or the whole folder when
+    /// nothing is picked. Called when the tool is opened, never while it runs.
+    fn tool_scope(&mut self) {
+        let sel = self.sel_paths();
+        self.tool_files = if sel.is_empty() { self.action_files() } else { sel };
+    }
+
+    /// The last image a slide show may show.
+    fn show_last_index(&self) -> usize {
+        if self.sel_set.len() > 1 {
+            self.sel_set.iter().next_back().copied().unwrap_or(0)
+        } else {
+            self.thumbs.len().saturating_sub(1)
+        }
+    }
+
     fn action_files(&self) -> Vec<PathBuf> {
         // same deterministic filename order as the CLI commands
         let mut v: Vec<PathBuf> = self.thumbs.iter().map(|t| t.path.clone()).collect();
@@ -1213,7 +1305,7 @@ impl App {
     /// sit on 200 files for a while.
     fn do_convert(&mut self) {
         // one selected file converts that file; nothing selected converts the folder
-        let mut files = self.sel_paths();
+        let mut files = if self.tool_files.is_empty() { self.action_files() } else { self.tool_files.clone() };
         if files.is_empty() { files = self.action_files(); }
         if files.is_empty() { self.status = "nothing to convert".into(); return; }
         let fmt = self.conv_fmt.clone();
@@ -1301,6 +1393,9 @@ impl App {
         m.insert("purge_on_exit".to_string(), (self.purge_on_exit as u8).to_string());
         m.insert("fit".to_string(), (self.fit as u8).to_string());
         m.insert("slide_secs".to_string(), format!("{:.1}", self.slide_secs));
+        m.insert("fs_status".to_string(), (self.fs_status as u8).to_string());
+        m.insert("random_slides".to_string(), (self.random_slides as u8).to_string());
+        m.insert("editor_cmd".to_string(), self.editor_cmd.clone());
         m.insert("sheet_cell".to_string(), self.sheet_cell.to_string());
         m.insert("sheet_cols".to_string(), self.sheet_cols.to_string());
         m.insert("sheet_per".to_string(), self.sheet_per.to_string());
@@ -1346,6 +1441,9 @@ impl App {
         if let Some(v) = num("purge_on_exit") { self.purge_on_exit = v == 1; }
         if let Some(v) = num("fit") { self.fit = v == 1; }
         if let Some(v) = m.get("slide_secs").and_then(|v| v.parse::<f32>().ok()) { self.slide_secs = v; }
+        if let Some(v) = num("fs_status") { self.fs_status = v == 1; }
+        if let Some(v) = num("random_slides") { self.random_slides = v == 1; }
+        if let Some(v) = m.get("editor_cmd") { self.editor_cmd = v.clone(); }
         if let Some(v) = num("sheet_cell") { self.sheet_cell = v; }
         if let Some(v) = num("sheet_cols") { self.sheet_cols = v; }
         if let Some(v) = num("sheet_per") { self.sheet_per = v as usize; }
@@ -1470,6 +1568,8 @@ impl App {
         if !asc { rows.reverse(); }
 
         let mut ctx_act_list: Option<Act> = None;
+        let mut empty_act_list: Option<Act> = None;
+        let mut drag_out: Option<Vec<PathBuf>> = None;
         let mut ctx_menu_convert = false;
         let mut ctx_menu_props = false;
         let mut anchor: Option<usize> = self.list_anchor;
@@ -1482,6 +1582,7 @@ impl App {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false]) // bar at the pane edge, not hugging the last column
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .drag_to_scroll(false)
             .show(ui, |ui| {
                 egui::Grid::new("detail_rows").striped(true).num_columns(12).spacing([18.0, 3.0]).show(ui, |ui| {
                     // ".." first, so the parent folder is always reachable
@@ -1498,7 +1599,7 @@ impl App {
                     for d in &self.dirs {
                         let name = d.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                         let w = 230.0_f32;
-                        let resp = Self::pane_row(ui, 0, &name, w, self.dark_ui);
+                        let resp = Self::pane_row(ui, 0, &name, w, self.dark_ui, false);
                         if resp.clicked() { goto = Some(d.clone()); }
                         if resp.double_clicked() { goto = Some(d.clone()); }
                         for col in 1..12 { if cols[col] { ui.label(""); } }
@@ -1567,6 +1668,9 @@ impl App {
                         resp.context_menu(|ui| {
                             if ui.button("Open").clicked() { open_img = Some(*i); ui.close_menu(); }
                             if ui.button("Slide Show").clicked() { ctx_act_list = Some(Act::SlideShow); ui.close_menu(); }
+                            if ui.button("Slide Show Random").clicked() { ctx_act_list = Some(Act::SlideShowRandom); ui.close_menu(); }
+                            ui.separator();
+                            if ui.button("Edit...").clicked() { ctx_act_list = Some(Act::Edit); ui.close_menu(); }
                             ui.separator();
                             if ui.button("Cut").clicked() { ctx_act_list = Some(Act::Cut); ui.close_menu(); }
                             if ui.button("Copy").clicked() { ctx_act_list = Some(Act::Copy); ui.close_menu(); }
@@ -1576,6 +1680,7 @@ impl App {
                             if ui.button("Delete").clicked() { ctx_act_list = Some(Act::Delete); ui.close_menu(); }
                             if ui.button("Rename").clicked() { ctx_act_list = Some(Act::Rename); ui.close_menu(); }
                             if ui.button("Transform...").clicked() { ctx_act_list = Some(Act::Transform); ui.close_menu(); }
+                            if ui.button("Lightbox...").clicked() { ctx_act_list = Some(Act::Lightbox); ui.close_menu(); }
                             if ui.button("Convert to...").clicked() { ctx_menu_convert = true; ui.close_menu(); }
                             if ui.button("Properties...").clicked() { ctx_menu_props = true; ui.close_menu(); }
                         });
@@ -1609,14 +1714,26 @@ impl App {
         if pressed {
             self.press_pos = cur_pos;
             self.press_dragged = false;
+            self.press_tile = cur_pos.and_then(|p| self.prev_tile_rects.iter()
+                .find(|(_, r)| r.contains(p)).map(|(i, _)| *i));
         }
         if let (Some(start), Some(cur)) = (self.press_pos, cur_pos) {
-            if !self.press_dragged && (cur - start).length() > 4.0 {
+            if !self.press_dragged && (cur - start).length() > 6.0 {
                 self.press_dragged = true;
-                self.band_start = Some(start);
+                match self.press_tile {
+                    Some(i) => {
+                        if !self.sel_set.contains(&i) {
+                            self.sel_set.clear();
+                            self.sel_set.insert(i);
+                        }
+                        self.selected = Some(i);
+                        drag_out = Some(self.sel_paths());
+                    }
+                    None => self.band_start = Some(start),
+                }
             }
         }
-        if release_now { self.press_pos = None; }
+        if release_now { self.press_pos = None; self.press_tile = None; }
         if let Some(start) = self.band_start {
             if let Some(cur) = ui.input(|i| i.pointer.interact_pos()) {
                 let band = egui::Rect::from_two_pos(start, cur);
@@ -1646,12 +1763,17 @@ impl App {
                 }
             }
         }
-        // right-click on empty space: the folder actions, as in the thumbnail view
+        // right-click on empty space: the folder actions, as in the thumbnail view.
+        // They ran through a variable that had already been applied, so nothing happened.
         bg.context_menu(|ui| {
-            if ui.button("New Folder").clicked() { ctx_act_list = Some(Act::NewFolder); ui.close_menu(); }
-            if ui.button("Select all files").clicked() { ctx_act_list = Some(Act::SelectAll); ui.close_menu(); }
-            if ui.button("Refresh").clicked() { ctx_act_list = Some(Act::Refresh); ui.close_menu(); }
+            if ui.button("Paste").clicked() { empty_act_list = Some(Act::Paste); ui.close_menu(); }
+            if ui.button("New Folder").clicked() { empty_act_list = Some(Act::NewFolder); ui.close_menu(); }
+            if ui.button("Select all files").clicked() { empty_act_list = Some(Act::SelectAll); ui.close_menu(); }
+            if ui.button("Refresh").clicked() { empty_act_list = Some(Act::Refresh); ui.close_menu(); }
         });
+        if let Some(a) = empty_act_list { let c = ui.ctx().clone(); self.apply_act(a, &c); }
+        self.prev_tile_rects = self.tile_rects.clone();
+        if let Some(paths) = drag_out.take() { dragout::drag_files(paths); }
         if let Some(i) = open_img {
             self.selected = Some(i);
             self.view_mode = true;
@@ -1672,9 +1794,13 @@ impl App {
     /// A folder/drive row the way Explorer draws it: icon at the left, name left-bound
     /// right after it, no frame, and the whole line is clickable (important for short
     /// names - Detlef).
-    fn pane_row(ui: &mut egui::Ui, kind: u8, label: &str, width: f32, dark: bool) -> egui::Response {
+    fn pane_row(ui: &mut egui::Ui, kind: u8, label: &str, width: f32, dark: bool, selected: bool) -> egui::Response {
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 18.0), egui::Sense::click());
-        if resp.hovered() {
+        // the folder we came out of stays highlighted, as the Windows tree does (Detlef)
+        if selected {
+            ui.painter().rect_filled(rect, 2.0,
+                if dark { egui::Color32::from_rgb(38, 52, 74) } else { egui::Color32::from_rgb(205, 220, 240) });
+        } else if resp.hovered() {
             ui.painter().rect_filled(rect, 2.0,
                 if dark { egui::Color32::from_gray(58) } else { egui::Color32::from_gray(226) });
         }
@@ -1732,9 +1858,8 @@ impl App {
     }
 
     fn do_sheet(&mut self) {
-        // the sheet follows the selection; the whole folder only when nothing is picked
-        let sel = self.sel_paths();
-        let files = if sel.is_empty() { self.action_files() } else { sel };
+        // the captured scope: the selection the button was pressed for (Detlef)
+        let files = if self.tool_files.is_empty() { self.action_files() } else { self.tool_files.clone() };
         if files.is_empty() { self.status = "nothing to put on a sheet".into(); return; }
         let cell = self.sheet_cell.clamp(48, 1024);
         let cols = self.sheet_cols.clamp(1, 20);
@@ -1755,10 +1880,17 @@ impl App {
             let mut made: Vec<std::path::PathBuf> = Vec::new();
             for (n, chunk) in files.chunks(per).enumerate() {
                 if cancel_sheet.load(std::sync::atomic::Ordering::Relaxed) { break; }
-                let cells: Vec<(image::ImageBuffer<image::Rgb<u8>, Vec<u8>>, u32, u32)> = chunk.iter().filter_map(|p| {
-                    let img = legacy::load_any(p).ok()?;
-                    Some((img.to_rgb8().clone(), img.width(), img.height()))
-                }).collect();
+                // load one image at a time so Cancel works on a 1230-image folder: the
+                // old code checked only between sheets, which was never (Detlef)
+                let mut cells: Vec<(image::ImageBuffer<image::Rgb<u8>, Vec<u8>>, u32, u32)> = Vec::new();
+                let mut cancelled = false;
+                for p in chunk.iter() {
+                    if cancel_sheet.load(std::sync::atomic::Ordering::Relaxed) { cancelled = true; break; }
+                    if let Ok(img) = legacy::load_any(p) {
+                        cells.push((img.to_rgb8().clone(), img.width(), img.height()));
+                    }
+                }
+                if cancelled { break; }
                 if cells.is_empty() { continue; }
                 // labels: the original's Labels tab, now selectable per line
                 let labels: Vec<String> = if cells.len() == chunk.len() {
@@ -1805,8 +1937,7 @@ impl App {
 
     /// HTML gallery on a worker thread with a completion message naming the page.
     fn do_gallery(&mut self) {
-        let sel = self.sel_paths();
-        let files = if sel.is_empty() { self.action_files() } else { sel };
+        let files = if self.tool_files.is_empty() { self.action_files() } else { self.tool_files.clone() };
         if files.is_empty() { self.status = "nothing to put in a gallery".into(); return; }
         let page_dir = self.root.clone();
         self.bg_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1902,7 +2033,7 @@ impl App {
     /// Apply a sequence of transforms to every selected file. JPEG rotations rewrite the
     /// EXIF orientation, so they stay lossless; anything else is decoded and re-encoded.
     fn apply_transforms(&mut self, ops: &[u8]) {
-        let paths = self.sel_paths();
+        let paths = if self.tool_files.is_empty() { self.sel_paths() } else { self.tool_files.clone() };
         if paths.is_empty() || ops.is_empty() { return; }
         let (mut ok, mut failed, mut last) = (0usize, 0usize, String::new());
         for path in &paths {
@@ -2020,6 +2151,20 @@ fn apply_one_transform(path: &std::path::Path, op: u8) -> Result<(), String> {
     }
 }
 
+/// A random element of the pool that is not the one showing now.
+fn pick_random(pool: &[usize], avoid: usize) -> Option<usize> {
+    if pool.is_empty() { return None; }
+    if pool.len() == 1 { return pool.first().copied(); }
+    // a deterministic pseudo random source is enough here; the point is "not in order"
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as usize)
+        .unwrap_or(0);
+    let mut idx = nanos % pool.len();
+    if pool[idx] == avoid { idx = (idx + 1) % pool.len(); }
+    Some(pool[idx])
+}
+
 fn is_sel_now(i: usize, set: &std::collections::BTreeSet<usize>, selected: Option<usize>) -> bool {
     set.contains(&i) || (set.is_empty() && selected == Some(i))
 }
@@ -2033,6 +2178,7 @@ enum Act {
     NewFolder, Refresh, Thumb(u32), Options,
     Sheet, Gallery, Lightbox, Levels, Plugins, CacheStats,
     About, Exit, AutoRefresh, Associate, OpenFolder, Convert, Shortcuts, Cache, Transform,
+    SlideShowRandom, Edit,
 }
 
 enum Dlg {
@@ -2070,8 +2216,33 @@ impl App {
             Act::Open => {
                 if self.selected.is_some() { self.view_mode = true; }
             }
+            Act::SlideShowRandom => {
+                self.random_slides = true;
+                self.apply_act(Act::SlideShow, ctx);
+            }
+            Act::Edit => {
+                // external editor (Detlef's wishlist): the configured program gets the
+                // selected files as arguments
+                let files = if self.tool_files.is_empty() { self.sel_paths() } else { self.tool_files.clone() };
+                if self.editor_cmd.trim().is_empty() {
+                    self.dlg = Some(Dlg::Notice(
+                        "No external editor set.\n\nTools > Options > Editor: pick the program \
+                         (Photoshop, Affinity, GIMP ...) and this menu entry sends the selected \
+                         images to it.".into()));
+                } else if files.is_empty() {
+                    self.status = "edit: nothing selected".into();
+                } else {
+                    let mut cmd = std::process::Command::new(self.editor_cmd.trim());
+                    for f in &files { cmd.arg(f); }
+                    match hidden(&mut cmd).spawn() {
+                        Ok(_) => self.status = format!("sent {} file(s) to {}", files.len(), self.editor_cmd.trim()),
+                        Err(e) => self.dlg = Some(Dlg::Notice(format!("Could not start the editor: {e}"))),
+                    }
+                }
+            }
             Act::SlideShow => {
                 // the button relabelled itself but nothing was shown (Detlef)
+                self.random_slides = false;
                 self.slideshow = true;
                 self.last_advance = Instant::now();
                 self.view_mode = true;
@@ -2190,12 +2361,14 @@ impl App {
                 }
             }
             Act::Convert => {
+                self.tool_scope();
                 self.dlg = Some(Dlg::Convert);
             }
             Act::Transform => {
+                self.tool_scope();
                 self.tf_ops = [false; 5];
-                self.tf_path = self.sel_path();
-                if self.sel_path().is_some() { self.dlg = Some(Dlg::Transform); }
+                self.tf_path = self.tool_files.first().cloned();
+                if !self.tool_files.is_empty() { self.dlg = Some(Dlg::Transform); }
             }
             Act::OpenFolder => {
                 // "Open" should mean open a folder - Open and Preview were the same
@@ -2204,12 +2377,14 @@ impl App {
                 self.dlg = Some(Dlg::OpenFolder(self.root.display().to_string()));
             }
             Act::Props => {
-                if self.sel_path().is_some() {
-                    self.props_tab = 0;
-                    self.dlg = Some(Dlg::Props);
-                }
+                // the path is captured now: the dialog used to follow the selection, so a
+                // click that cleared the selection closed it (Detlef)
+                self.props_path = self.sel_path();
+                self.props_tab = 0;
+                if self.props_path.is_some() { self.dlg = Some(Dlg::Props); }
             }
             Act::Convert => {
+                self.tool_scope();
                 self.dlg = Some(Dlg::Convert);
             }
             Act::OpenFolder => {
@@ -2251,10 +2426,17 @@ impl App {
             }
             Act::Thumb(px) => self.thumb_px = px as f32,
             Act::Options => self.show_options = true,
-            Act::Sheet => self.do_sheet(),
-            Act::Gallery => self.do_gallery(),
+            Act::Sheet => {
+                self.tool_scope();
+                self.dlg = Some(Dlg::SheetOptions);
+            }
+            Act::Gallery => {
+                self.tool_scope();
+                self.gal_dialog = true;
+            }
             Act::Lightbox => {
                 // start from the current selection each time it is opened
+                self.tool_scope();
                 self.lb_order.clear();
                 self.lb_sel.clear();
                 self.lb_open = true;
@@ -2670,9 +2852,9 @@ impl App {
 
         if self.show_options {
             let mut open = true;
-            egui::Window::new("Options").open(&mut open).default_width(520.0).show(ctx, |ui| {
+            egui::Window::new("Options").open(&mut open).default_width(560.0).show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    for (lbl, idx) in [("Thumbnails", 1u8), ("Viewer", 2), ("Slide Show", 3), ("Display", 4)] {
+                    for (lbl, idx) in [("Thumbnails", 1u8), ("Viewer", 2), ("Slide Show", 3), ("Display", 4), ("Editor", 5)] {
                         ui.selectable_value(&mut self.opt_tab, idx, lbl);
                     }
                 });
@@ -2691,7 +2873,45 @@ impl App {
                     }
                     3 => {
                         ui.add(egui::Slider::new(&mut self.slide_secs, 0.5..=10.0).text("seconds per image"));
+                        ui.checkbox(&mut self.random_slides, "Random order");
                         ui.checkbox(&mut self.slideshow, "Slide show running");
+                        ui.label(egui::RichText::new(
+                            "The show walks the selection, or the folder when nothing is selected, and stops after the last image.").weak());
+                    }
+                    5 => {
+                        ui.label("Program that EDIT... sends the selected images to:");
+                        ui.text_edit_singleline(&mut self.editor_cmd);
+                        ui.horizontal(|ui| {
+                            if ui.button("Browse for folder...").clicked() {
+                                if let Some(dir) = pickdir::pick_folder("Folder that holds the editor") {
+                                    self.editor_pick = pickdir::exes_in(&dir);
+                                }
+                            }
+                            if !self.editor_pick.is_empty() {
+                                ui.menu_button("found programs", |ui| {
+                                    for exe in self.editor_pick.clone() {
+                                        let label = exe.file_name().map(|n| n.to_string_lossy().to_string())
+                                            .unwrap_or_default();
+                                        if ui.button(label).clicked() {
+                                            self.editor_cmd = exe.display().to_string();
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+                            }
+                            if !self.editor_cmd.trim().is_empty() {
+                                if ui.button("Test with this folder").clicked() {
+                                    let mut cmd = std::process::Command::new(self.editor_cmd.trim());
+                                    cmd.arg(self.root.clone());
+                                    match hidden(&mut cmd).spawn() {
+                                        Ok(_) => self.status = "editor started".into(),
+                                        Err(e) => self.status = format!("editor failed: {e}"),
+                                    }
+                                }
+                            }
+                        });
+                        ui.label(egui::RichText::new(
+                            "The right-click menu entry EDIT... passes every selected file as an argument.").weak());
                     }
                     _ => {
                         ui.horizontal(|ui| {
@@ -2700,6 +2920,15 @@ impl App {
                             }
                         });
                         ui.checkbox(&mut self.purge_on_exit, "Purge thumbnail cache on exit");
+                        let mut cached = self.cache.enabled;
+                        if ui.checkbox(&mut cached, "Keep a thumbnail cache on disk").changed() {
+                            self.cache = cache::Cache::new(cached);
+                            if !cached { self.cache.purge(); }
+                            let root = self.root.clone();
+                            self.scan(root);
+                        }
+                        ui.label(egui::RichText::new(
+                            "Purge on exit empties the cache when the window closes; a folder opened afterwards is decoded again once and cached again.").weak());
                     }
                 }
                 ui.separator();
@@ -2716,7 +2945,8 @@ impl App {
     /// Image properties: a preview and the file facts on one tab, EXIF on a second that
     /// only appears when the file records any. Erase EXIF works on JPEGs.
     fn show_props_dialog(&mut self, ctx: &egui::Context) {
-        let Some(path) = self.sel_path() else { self.dlg = None; return };
+        if self.props_path.is_none() { self.props_path = self.sel_path(); }
+        let Some(path) = self.props_path.clone() else { self.dlg = None; return };
         let e = if let Some(c) = self.exif_cache.get(&path) { c.clone() } else {
             let got = legacy::exif::summary_from_path(&path);
             self.exif_cache.insert(path.clone(), got.clone());
@@ -2825,7 +3055,7 @@ impl App {
                 Err(e) => self.status = format!("EXIF removal failed: {e}"),
             }
         }
-        if !win_open { self.dlg = None; }
+        if !win_open { self.dlg = None; self.props_path = None; }
     }
 
     /// Transform dialog, after the original: a mini preview and the five toggles.
@@ -2941,7 +3171,15 @@ impl App {
                     });
                     ui.end_row();
                     ui.label("To folder");
-                    ui.text_edit_singleline(&mut self.conv_dir);
+                    ui.horizontal(|ui| {
+                        ui.text_edit_singleline(&mut self.conv_dir);
+                        // the shell's own folder picker: no path typing needed
+                        if ui.button("Browse...").clicked() {
+                            if let Some(dir) = pickdir::pick_folder("Convert into this folder") {
+                                self.conv_dir = dir.display().to_string();
+                            }
+                        }
+                    });
                     ui.end_row();
                     ui.label("If the file exists");
                     let same_dir = self.conv_dir.trim().is_empty()
@@ -3232,19 +3470,24 @@ impl App {
     }
 
     fn show_rename_series(&mut self, ctx: &egui::Context) {
-        let names: Vec<String> = self.sel_paths().iter()
+        // F2 with nothing selected means "this folder" (Detlef renames a folder of 1230
+        // images); an emptied selection must not close the dialog while it is open
+        let sel = self.sel_paths();
+        let scope = if sel.is_empty() { self.action_files() } else { sel };
+        let names: Vec<String> = scope.iter()
             .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
             .collect();
         if names.is_empty() {
-            self.dlg = None;
+            self.status = "rename: nothing in this folder to rename".into();
             return;
         }
         let mut open = true;
         let mut ok = false;
         let mut cancel = false;
         let mut tpl = self.rename_tpl.clone();
-        // if the template would collide with existing names, start after the highest
-        let mut start = self.rename_start.max(self.next_free_start());
+        // the number the user typed wins. Forcing it to the first free number meant a
+        // folder of 1230 images could never start below 10000 (Detlef).
+        let mut start = if self.rename_start == 0 { self.next_free_start() } else { self.rename_start };
 
         egui::Window::new("Rename series").collapsible(false).resizable(false)
             .open(&mut open).show(ctx, |ui| {
@@ -3269,6 +3512,15 @@ impl App {
                 });
                 ui.separator();
                 let plan = lightbox::plan(&names, &tpl, start as i64);
+                let existing: std::collections::BTreeSet<String> =
+                    names.iter().map(|n| n.to_ascii_lowercase()).collect();
+                let clashes = plan.iter().filter(|(o, n)|
+                    existing.contains(&n.to_ascii_lowercase()) && !o.eq_ignore_ascii_case(n)).count();
+                if clashes > 0 {
+                    ui.label(egui::RichText::new(format!(
+                        "{} target name(s) already exist - shown in red. Pick a different start number.",
+                        clashes)).color(egui::Color32::from_rgb(235, 105, 85)));
+                }
                 egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                     egui::Grid::new("rename_series").striped(true).show(ui, |ui| {
                         ui.label(egui::RichText::new("Old name").strong());
@@ -3276,7 +3528,15 @@ impl App {
                         ui.end_row();
                         for (o, n) in &plan {
                             ui.label(o);
-                            ui.label(n);
+                            // a name that is already taken is red, so an automatic
+                            // correction is visible instead of silent (Detlef)
+                            let clash = existing.contains(&n.to_ascii_lowercase())
+                                && !o.eq_ignore_ascii_case(n);
+                            if clash {
+                                ui.label(egui::RichText::new(n).color(egui::Color32::from_rgb(235, 105, 85)));
+                            } else {
+                                ui.label(n);
+                            }
                             ui.end_row();
                         }
                     });
@@ -3875,7 +4135,27 @@ impl eframe::App for App {
             && self.selected.is_some()
             && self.last_advance.elapsed() > Duration::from_secs_f32(self.slide_secs)
         {
-            self.step(1);
+            // the show walks the selection (or the folder) and STOPS after the last image;
+            // it used to jump back to the first one and loop forever (Detlef)
+            let last = self.show_last_index();
+            let at_end = self.selected.map(|s| s >= last).unwrap_or(true);
+            if at_end {
+                self.slideshow = false;
+                self.status = "slide show finished".into();
+            } else if self.random_slides {
+                // wishlist: random order, never the image that is showing now
+                let pool: Vec<usize> = if self.sel_set.len() > 1 {
+                    self.sel_set.iter().copied().collect()
+                } else {
+                    (0..self.thumbs.len()).collect()
+                };
+                if let Some(pick) = pick_random(&pool, self.selected.unwrap_or(0)) {
+                    self.selected = Some(pick);
+                    self.scroll_to_sel = true;
+                }
+            } else {
+                self.step(1);
+            }
             self.last_advance = Instant::now();
         }
 
@@ -3912,7 +4192,14 @@ impl eframe::App for App {
         // BACKSPACE: one level up (Explorer)
         if !typing && nav_raw(egui::Key::Backspace) {
             match self.root.parent() {
-                Some(parent) => { let p = parent.to_path_buf(); self.drives_view = false; self.scan(p); }
+                Some(parent) => {
+                    let p = parent.to_path_buf();
+                    // keep the folder we came from selected in the pane (Detlef)
+                    self.mark_dir = Some(self.root.clone());
+                    self.mark_dir_scroll = true;
+                    self.drives_view = false;
+                    self.scan(p);
+                }
                 // a drive root has no parent: show all drives, like Explorer's "This PC"
                 None => { self.drives_view = true; self.status = "This PC".into(); }
             }
@@ -3926,38 +4213,10 @@ impl eframe::App for App {
             if nav_raw(egui::Key::ArrowUp) { self.pending_scroll.y += step; }
             if nav_raw(egui::Key::ArrowDown) { self.pending_scroll.y -= step; }
         }
-        if !panning && !typing && (nav_raw(egui::Key::ArrowRight) || ctx.input(|i| i.key_pressed(egui::Key::ArrowDown))) {
-            let shift = ctx.input(|i| i.modifiers.shift);
-            let from = self.sel_anchor.or(self.selected);
-            self.step(1);
-            if shift {
-                if let (Some(a), Some(b)) = (from, self.selected) {
-                    // keep the anchor fixed and rebuild the range in VISUAL order
-                    self.select_visual_range(a, b);
-                    self.sel_anchor = Some(a);
-                }
-            } else if ctx.input(|i| i.modifiers.command) {
-                // CTRL: keep what was selected and add the item the cursor lands on
-                if let Some(b) = self.selected { self.sel_set.insert(b); }
-            } else {
-                self.sel_anchor = self.selected;
-            }
-            self.last_advance = Instant::now();
-        }
-        if !panning && !typing && (nav_raw(egui::Key::ArrowLeft) || ctx.input(|i| i.key_pressed(egui::Key::ArrowUp))) {
-            let shift = ctx.input(|i| i.modifiers.shift);
-            let from = self.sel_anchor.or(self.selected);
-            self.step(-1);
-            if shift {
-                if let (Some(a), Some(b)) = (from, self.selected) {
-                    self.select_visual_range(a, b);
-                    self.sel_anchor = Some(a);
-                }
-            } else {
-                self.sel_anchor = self.selected;
-            }
-            self.last_advance = Instant::now();
-        }
+        if !panning && !typing && nav_raw(egui::Key::ArrowRight) { self.nav_move(ctx, None, 1); }
+        if !panning && !typing && nav_raw(egui::Key::ArrowLeft) { self.nav_move(ctx, None, -1); }
+        if !panning && !typing && ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) { self.nav_move(ctx, Some(1), 0); }
+        if !panning && !typing && ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) { self.nav_move(ctx, Some(-1), 0); }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             // every dialog must close on ESC - the lightbox did not (Detlef)
             if self.dlg.is_some() {
@@ -4105,7 +4364,12 @@ impl eframe::App for App {
         } else if ctx.input(|i| !i.modifiers.shift && i.key_pressed(egui::Key::M)) && self.selected.is_some() {
             self.do_flip_sel(false);
         }
-        if self.slideshow && ctx.input(|i| i.pointer.any_click()) {
+        // a click stops the show, but not the click that started it: the button press was
+        // still in the input queue, so the show stopped on its first frame (Detlef)
+        if self.slideshow
+            && self.last_advance.elapsed() > Duration::from_millis(500)
+            && ctx.input(|i| i.pointer.any_click())
+        {
             self.slideshow = false;
             self.status = "slide show stopped".into();
         }
@@ -4128,6 +4392,11 @@ impl eframe::App for App {
         if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
             self.slideshow = !self.slideshow;
             self.last_advance = Instant::now();
+        }
+        // B: the full screen status bar, remembered (Detlef's wishlist)
+        if !typing && ctx.input(|i| i.key_pressed(egui::Key::B)) && self.full_screen {
+            self.fs_status = !self.fs_status;
+            self.status = if self.fs_status { "status bar on".into() } else { "status bar off".into() };
         }
 
         if let Some(i) = self.selected {
@@ -4155,7 +4424,7 @@ impl eframe::App for App {
                             self.view_mode = false;
                         }
                         ui.separator();
-                        ui.label(egui::RichText::new(name).strong());
+                        ui.label(egui::RichText::new(name.clone()).strong());
                         ui.label(egui::RichText::new(format!("{} / {}", i + 1, self.thumbs.len())).weak());
                         ui.separator();
                         if ui.selectable_label(self.fit, "fit").clicked() {
@@ -4174,6 +4443,30 @@ impl eframe::App for App {
                     });
                 });
                 } // end of the "not full screen" view bar
+                // the status bar ACDSee had: B toggles it and the choice is remembered
+                if self.full_screen && self.fs_status {
+                    egui::TopBottomPanel::bottom("fs_status").show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            let t = self.thumbs.get(i);
+                            ui.label(format!("{} / {}", i + 1, self.thumbs.len()));
+                            ui.separator();
+                            ui.label(name.clone());
+                            if let Some(t) = t {
+                                ui.separator();
+                                ui.label(fmt_size(t.bytes));
+                                ui.separator();
+                                let ext = t.path.extension().map(|e| e.to_string_lossy().to_ascii_uppercase()).unwrap_or_default();
+                                ui.label(format!("{}x{}x24b {}", t.dims.0, t.dims.1, ext));
+                                ui.separator();
+                                ui.label(fmt_time(t.modified));
+                            }
+                            if !self.status.is_empty() {
+                                ui.separator();
+                                ui.label(egui::RichText::new(&self.status).weak());
+                            }
+                        });
+                    });
+                }
                 let frame = if self.full_screen { egui::Frame::none() } else { egui::Frame::central_panel(&ctx.style()) };
                 egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
                     // Mouse wheel steps through images in view/full-screen mode: the
@@ -4206,6 +4499,31 @@ impl eframe::App for App {
                     if self.full_screen {
                         // full screen: black canvas, image fitted to the screen
                         ui.painter().rect_filled(ui.max_rect(), 0.0, egui::Color32::BLACK);
+                        // ACDSee's full screen had its own menu (Detlef's wishlist): delete
+                        // both ways, the status bar switch and a way out.
+                        let fs_bg = ui.interact(ui.max_rect(), egui::Id::new("fs_menu"),
+                            egui::Sense::click_and_drag());
+                        let mut fs_act: Option<Act> = None;
+                        let mut fs_exit = false;
+                        let mut fs_bar = false;
+                        fs_bg.context_menu(|ui| {
+                            if ui.button("Delete (Recycle Bin)").clicked() {
+                                fs_act = Some(Act::Delete); ui.close_menu();
+                            }
+                            if ui.button("Delete permanently").clicked() {
+                                fs_act = None; fs_exit = false; ui.close_menu();
+                                self.dlg = Some(Dlg::ConfirmPermanentDelete);
+                            }
+                            ui.separator();
+                            if ui.button(if self.fs_status { "Status bar: on" } else { "Status bar: off" }).clicked() {
+                                fs_bar = true; ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button("Exit full screen").clicked() { fs_exit = true; ui.close_menu(); }
+                        });
+                        if fs_bar { self.fs_status = !self.fs_status; }
+                        if fs_exit { self.full_screen = false; ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false)); }
+                        if let Some(a) = fs_act { self.apply_act(a, ctx); }
                     }
                     let full = self.preview_for == Some(i);
                     let (tex, dims) = if full {
@@ -4322,8 +4640,11 @@ impl eframe::App for App {
                     }
                 }
                 ui.separator();
+                // the toolbar and About disagreed: one counted cache hits, the other
+                // files (Detlef's screenshot). Both count files now.
+                let sel_n = self.sel_set.len().max(if self.selected.is_some() { 1 } else { 0 });
                 ui.label(format!("{} img", self.thumbs.len()));
-                ui.label(egui::RichText::new(format!("{} cache", self.hits)).weak());
+                if sel_n > 1 { ui.label(egui::RichText::new(format!("{} selected", sel_n)).weak()); }
                 if self.loading > 0 {
                     ui.spinner();
                     ui.label(format!("{} decoding", self.loading));
@@ -4359,19 +4680,14 @@ impl eframe::App for App {
                     }
                 }
                 if ui.button("transform").on_hover_text("rotate and mirror (Ctrl+J)").clicked() {
-                    self.tf_ops = [false; 5];
-                    self.tf_path = self.sel_path();
-                    if self.sel_path().is_some() { self.dlg = Some(Dlg::Transform); }
+                    self.apply_act(Act::Transform, ui.ctx());
                 }
                 if ui.button("contact sheet").on_hover_text("size, columns, file name and folder are configurable").clicked() {
-                    self.dlg = Some(Dlg::SheetOptions);
-                }
-                if false && ui.button("sheet").clicked() {
-                    self.do_sheet();
+                    self.apply_act(Act::Sheet, ui.ctx());
                 }
                 if ui.button("HTML gallery").on_hover_text("build ImageMap.htm plus a thumbs folder").clicked() {
                     // options first: size, format and whether names are printed
-                    self.gal_dialog = true;
+                    self.apply_act(Act::Gallery, ui.ctx());
                 }
                 if ui.button("lightbox").clicked() {
                     self.lb_order.clear();
@@ -4403,6 +4719,37 @@ impl eframe::App for App {
                 }
             });
         });
+
+        // Status bar first, so it spans the whole window: a bottom panel added after the
+        // side panels only gets the middle column, and its last field was cut off.
+        if !self.view_mode {
+            egui::TopBottomPanel::bottom("statusbar").show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let total_bytes: u64 = self.thumbs.iter().map(|t| t.bytes).sum();
+                    ui.label(format!("Total {} file(s) ({})", self.thumbs.len(), fmt_size(total_bytes)));
+                    let sel_idx = self.sel_indices();
+                    if sel_idx.len() > 1 {
+                        ui.separator();
+                        let bytes: u64 = sel_idx.iter()
+                            .filter_map(|i| self.thumbs.get(*i)).map(|t| t.bytes).sum();
+                        ui.label(format!("Selected {} file(s) ({})", sel_idx.len(), fmt_size(bytes)));
+                    } else if let Some(t) = self.selected.and_then(|i| self.thumbs.get(i)) {
+                        ui.separator();
+                        ui.label(format!("{}, {}", fmt_size(t.bytes), fmt_time(t.modified)));
+                        ui.separator();
+                        let ext = t.path.extension()
+                            .map(|e| e.to_string_lossy().to_ascii_uppercase()).unwrap_or_default();
+                        ui.label(t.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+                        ui.separator();
+                        ui.label(format!("{}x{}x24b {}", t.dims.0, t.dims.1, ext));
+                    }
+                    if !self.status.is_empty() {
+                        ui.separator();
+                        ui.label(egui::RichText::new(&self.status).weak());
+                    }
+                });
+            });
+        }
 
         if self.show_left {
         egui::SidePanel::left("folders").default_width(220.0).show(ctx, |ui| {
@@ -4459,7 +4806,13 @@ impl eframe::App for App {
                         }
                     }
                     let w = (ui.available_width() - 4.0).max(40.0);
-                    let resp = Self::pane_row(ui, 0, &name, w, self.dark_ui);
+                    let marked = self.mark_dir.as_deref() == Some(d.as_path());
+                    let resp = Self::pane_row(ui, 0, &name, w, self.dark_ui, marked);
+                    if marked && self.mark_dir_scroll {
+                        // bring it into view when the pane is long
+                        ui.scroll_to_rect(resp.rect, Some(egui::Align::Center));
+                        self.mark_dir_scroll = false;
+                    }
                     if resp.clicked() {
                         goto = Some(d.clone());
                     }
@@ -4612,6 +4965,9 @@ impl eframe::App for App {
         self.show_progress_dialog(ctx);
 
         let mut ctx_act: Option<Act> = None;
+        // actions from the empty-space menu: they are resolved after the grid, where the
+        // rectangle of every tile is known, so the variable has to live out here
+        let mut empty_act: Option<Act> = None;
         let mut inline_commit: Option<usize> = None;
         let mut inline_cancel = false;
         let mut open_fs: Option<usize> = None;
@@ -4672,7 +5028,7 @@ impl eframe::App for App {
                 return;
             }
             let cell = self.thumb_px;
-            let mut empty_act: Option<Act> = None;
+            let mut drag_out: Option<Vec<PathBuf>> = None;
             let cp = Self::caption_px(cell);
             let tile_h = if self.show_labels { cell + cp * 3.4 + 10.0 } else { cell };
             self.tile_rects.clear();
@@ -4694,28 +5050,52 @@ impl eframe::App for App {
                 let on_scrollbar = pos.map(|p| p.x > pane_rect.max.x - 18.0).unwrap_or(false);
                 self.press_pos = if on_scrollbar { None } else { pos };
                 self.press_dragged = false;
+                // did the press land on a picture? (rectangles from the last frame - this
+                // frame has not drawn any yet)
+                self.press_tile = if on_scrollbar { None } else {
+                    pos.and_then(|p| self.prev_tile_rects.iter()
+                        .find(|(_, r)| r.contains(p)).map(|(i, _)| *i))
+                };
                 // a click in the folder view ends address-bar editing (Explorer does this)
                 self.path_editing = false;
                 self.path_focus = false;
             }
             if down {
                 if let (Some(start), Some(cur)) = (self.press_pos, pos) {
-                    if !self.press_dragged && (cur - start).length() > 4.0 {
+                    if !self.press_dragged && (cur - start).length() > 6.0 {
                         self.press_dragged = true;
-                        self.band_start = Some(start);
+                        match self.press_tile {
+                            // dragging a picture hands the file(s) to the shell: Explorer,
+                            // the desktop, Photoshop (Detlef: "D'n'D is the way to go")
+                            Some(i) => {
+                                if !self.sel_set.contains(&i) {
+                                    self.sel_set.clear();
+                                    self.sel_set.insert(i);
+                                }
+                                self.selected = Some(i);
+                                drag_out = Some(self.sel_paths());
+                            }
+                            // empty space keeps the selection box
+                            None => self.band_start = Some(start),
+                        }
                     }
                 }
             }
             if released {
                 self.press_pos = None;
                 self.press_dragged = false;
+                self.press_tile = None;
             }
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false]) // fill the panel, so the bar is at the edge
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                // egui scrolls a scroll area when it is dragged, which moved the whole
+                // view while a selection box was being pulled (Detlef)
+                .drag_to_scroll(false)
                 .show(ui, |ui| {
                 let avail = ui.available_width();
                 let cols = ((avail / (cell + 12.0)).floor() as usize).max(1);
+                self.grid_cols = cols;
                 egui::Grid::new("grid").spacing([8.0, 8.0]).show(ui, |ui| {
                     // subfolders first, as tiles, so the grid shows the whole folder
                     let mut slot = 0usize;
@@ -4743,7 +5123,8 @@ impl eframe::App for App {
                         if label.chars().count() > max_chars { label = label.chars().take(max_chars.saturating_sub(2)).collect::<String>() + ".."; }
                         // clip: a long folder name used to spill outside its tile
                         let clip = ui.painter().with_clip_rect(rect);
-                        clip.text(egui::pos2(rect.center().x, rect.bottom() - 8.0), egui::Align2::CENTER_CENTER,
+                        // one line up: descenders of g/j/p were cut by the tile edge (Detlef)
+                        clip.text(egui::pos2(rect.center().x, rect.bottom() - Self::caption_px(cell) * 0.7 - 4.0), egui::Align2::CENTER_CENTER,
                             label, egui::FontId::proportional(Self::caption_px(cell)),
                             if self.dark_ui { egui::Color32::from_gray(225) } else { egui::Color32::from_gray(35) });
                         if resp.clicked() { goto_dir = Some(d.clone()); }
@@ -4942,6 +5323,9 @@ impl eframe::App for App {
                             }
                             if ui.button("Slide Show").clicked() { ctx_act = Some(Act::SlideShow); ui.close_menu(); }
                             if ui.button("Slide Show Recursive").clicked() { ctx_act = Some(Act::SlideShowRecursive); ui.close_menu(); }
+                            if ui.button("Slide Show Random").clicked() { ctx_act = Some(Act::SlideShowRandom); ui.close_menu(); }
+                            ui.separator();
+                            if ui.button("Edit...").clicked() { ctx_act = Some(Act::Edit); ui.close_menu(); }
                             ui.separator();
                             if ui.button("Cut").clicked() { ctx_act = Some(Act::Cut); ui.close_menu(); }
                             if ui.button("Copy").clicked() { ctx_act = Some(Act::Copy); ui.close_menu(); }
@@ -4954,6 +5338,7 @@ impl eframe::App for App {
                             if ui.button("Rename").clicked() { ctx_act = Some(Act::Rename); ui.close_menu(); }
                             // descript.ion is legacy; Description stays for folders that already have one
                             if ui.button("Transform...").clicked() { ctx_act = Some(Act::Transform); ui.close_menu(); }
+                            if ui.button("Lightbox...").clicked() { ctx_act = Some(Act::Lightbox); ui.close_menu(); }
                             if ui.button("Convert to...").clicked() { ctx_act = Some(Act::Convert); ui.close_menu(); }
                             ui.separator();
                             if ui.button("Properties...").clicked() { ctx_act = Some(Act::Props); ui.close_menu(); }
@@ -4973,6 +5358,7 @@ impl eframe::App for App {
                     self.band_start = ui.input(|i| i.pointer.interact_pos());
                 }
                 bg_resp.context_menu(|ui| {
+                    if ui.button("Paste").clicked() { empty_act = Some(Act::Paste); ui.close_menu(); }
                     if ui.button("New Folder").clicked() { empty_act = Some(Act::NewFolder); ui.close_menu(); }
                     if ui.button("Select all files").clicked() { empty_act = Some(Act::SelectAll); ui.close_menu(); }
                     if ui.button("Refresh").clicked() { empty_act = Some(Act::Refresh); ui.close_menu(); }
@@ -5010,6 +5396,20 @@ impl eframe::App for App {
                         }
                     }
                 }
+                // the view only follows the pointer once it reaches the top or bottom
+                // edge of the pane - not on every vertical move (Detlef)
+                if self.band_start.is_some() && ui.input(|i| i.pointer.primary_down()) {
+                    if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
+                        let edge = 36.0;
+                        let speed = 16.0;
+                        let d = if p.y < pane_rect.top() + edge {
+                            -speed * ((pane_rect.top() + edge - p.y) / edge).clamp(0.2, 1.0)
+                        } else if p.y > pane_rect.bottom() - edge {
+                            speed * ((p.y - (pane_rect.bottom() - edge)) / edge).clamp(0.2, 1.0)
+                        } else { 0.0 };
+                        if d != 0.0 { ui.scroll_with_delta(egui::vec2(0.0, d)); }
+                    }
+                }
                 if let Some(start) = self.band_start {
                     if let Some(cur) = ui.input(|i| i.pointer.interact_pos()) {
                         let band = egui::Rect::from_two_pos(start, cur);
@@ -5030,6 +5430,10 @@ impl eframe::App for App {
                         }
                     }
                 }
+                // the tiles this frame drew are what the next press tests against
+                self.prev_tile_rects = self.tile_rects.clone();
+                // a drag that started on a picture belongs to the shell now
+                if let Some(paths) = drag_out.take() { dragout::drag_files(paths); }
             });
         });
         if let Some((ei, _)) = self.inline_edit {
@@ -5074,6 +5478,11 @@ impl eframe::App for App {
             self.full_screen = true;
         }
         if let Some(a) = ctx_act {
+            self.apply_act(a, ctx);
+        }
+        // the background menu's actions were collected but never run (Detlef: choosing
+        // anything from the empty-space menu did nothing)
+        if let Some(a) = empty_act {
             self.apply_act(a, ctx);
         }
     }
@@ -5134,6 +5543,18 @@ fn software_gl_beside_exe() -> bool {
         .unwrap_or(false)
 }
 
+/// "1,3 MB" - the way Explorer writes sizes.
+fn fmt_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    let b = bytes as f64;
+    // a decimal comma, as ACDSee and Explorer write it here (Detlef's screenshots)
+    let de = |v: f64, unit: &str| format!("{:.1} {}", v, unit).replace('.', ",");
+    if b >= KB * KB * KB { de(b / (KB * KB * KB), "GB") }
+    else if b >= KB * KB { de(b / (KB * KB), "MB") }
+    else if b >= KB { de(b / KB, "KB") }
+    else { format!("{} bytes", bytes) }
+}
+
 /// yyyy-mm-dd hh:mm from a unix timestamp, without pulling in a date crate.
 fn camera_label(e: &legacy::exif::Summary) -> String {
     if e.model.is_empty() { return e.make.clone(); }
@@ -5165,6 +5586,7 @@ fn fmt_focal(e: &legacy::exif::Summary) -> String {
 }
 
 fn fmt_time(secs: u64) -> String {
+    // dd.mm.yyyy hh:mm - the format Detlef reads in ACDSee and in Explorer (de-DE)
     if secs == 0 { return String::new(); }
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
@@ -5180,7 +5602,7 @@ fn fmt_time(secs: u64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
-    format!("{:04}-{:02}-{:02} {:02}:{:02}", y, m, d, hh, mm)
+    format!("{:02}.{:02}.{:04} {:02}:{:02}", d, m, y, hh, mm)
 }
 
 fn install_crash_log() {
