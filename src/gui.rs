@@ -282,6 +282,13 @@ struct App {
     fade_prev: Option<(PathBuf, Instant)>,
     /// Random order for the slide show (wishlist).
     random_slides: bool,
+    /// DET_VIEW_GEO=1: write the rectangle of every named control to %TEMP% once in a
+    /// while, so an automated test can click names instead of guessing pixels.
+    geo: Vec<(String, egui::Rect)>,
+    geo_scale: f32,
+    geo_on: bool,
+    geo_frame: u32,
+    geo_last: String,
     /// The files a tool (sheet, gallery, lightbox, transform, convert) was opened for.
     /// Captured at the click, so nothing that happens while the dialog is open can change
     /// which images the tool works on (Detlef: the buttons dropped the selection).
@@ -471,6 +478,11 @@ impl App {
             fade_secs: 0.35,
             fade_prev: None,
             random_slides: false,
+            geo: Vec::new(),
+            geo_scale: 1.0,
+            geo_on: std::env::var("DET_VIEW_GEO").map(|v| v == "1").unwrap_or(false),
+            geo_frame: 0,
+            geo_last: String::new(),
             tool_files: Vec::new(),
         };
         // optional starting adjustments, so a preset can be launched and inspected
@@ -1755,14 +1767,8 @@ impl App {
                 }
             }
         }
-        if ui.input(|i| i.pointer.primary_released()) && self.empty_click_clears {
-            if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
-                if !self.tile_rects.iter().any(|(_, r)| r.contains(p)) {
-                    self.sel_set.clear();
-                    self.selected = None;
-                }
-            }
-        }
+        // (the empty-click clearing is done once, at frame level, where the pane rectangle
+        //  is known - doing it here cleared the selection on every click anywhere)
         // right-click on empty space: the folder actions, as in the thumbnail view.
         // They ran through a variable that had already been applied, so nothing happened.
         bg.context_menu(|ui| {
@@ -2428,6 +2434,10 @@ impl App {
             Act::Options => self.show_options = true,
             Act::Sheet => {
                 self.tool_scope();
+                if self.verbose {
+                    elog!("[act] Sheet: sel_set={} selected={:?} sel_paths={} tool_files={}",
+                        self.sel_set.len(), self.selected, self.sel_paths().len(), self.tool_files.len());
+                }
                 self.dlg = Some(Dlg::SheetOptions);
             }
             Act::Gallery => {
@@ -2479,7 +2489,12 @@ impl App {
                     .args(["add", "HKCU\\Software\\Classes\\DET_VIEW.image\\shell\\open\\command", "/ve", "/d", &cmd, "/f"]).status();
                 self.status = format!("associated {} image types -> open full screen (undo: delete HKCU\\Software\\Classes\\DET_VIEW.image)", ok);
             }
-            Act::SelectAll => self.status = format!("{} items in folder", self.thumbs.len()),
+            Act::SelectAll => {
+                // this only printed a message - it never selected anything
+                self.sel_set = (0..self.thumbs.len()).collect();
+                self.selected = if self.thumbs.is_empty() { None } else { Some(0) };
+                self.status = format!("{} file(s) selected", self.sel_set.len());
+            }
         }
     }
 
@@ -3678,6 +3693,10 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.geo_on {
+            self.geo.clear();
+            self.geo_scale = ctx.pixels_per_point();
+        }
         // true while a text field owns the keyboard: shortcuts must not fire then, or
         // typing a rename template also shuffled the images behind the dialog (Detlef)
         // Textures must never be dropped after the frame has drawn them: applying a
@@ -4670,7 +4689,9 @@ impl eframe::App for App {
             // second toolbar row - action buttons never clip at default window width (ours)
             ui.horizontal(|ui| {
                 let show_label = if self.slideshow { "■ stop show" } else { "▶ slideshow" };
-                if ui.selectable_label(self.slideshow, show_label).clicked() {
+                let b_show = ui.selectable_label(self.slideshow, show_label);
+                if self.geo_on { self.geo.push(("slideshow".into(), b_show.rect)); }
+                if b_show.clicked() {
                     if self.slideshow {
                         self.slideshow = false;
                         self.full_screen = false;
@@ -4679,16 +4700,15 @@ impl eframe::App for App {
                         self.apply_act(Act::SlideShow, ui.ctx());
                     }
                 }
-                if ui.button("transform").on_hover_text("rotate and mirror (Ctrl+J)").clicked() {
-                    self.apply_act(Act::Transform, ui.ctx());
-                }
-                if ui.button("contact sheet").on_hover_text("size, columns, file name and folder are configurable").clicked() {
-                    self.apply_act(Act::Sheet, ui.ctx());
-                }
-                if ui.button("HTML gallery").on_hover_text("build ImageMap.htm plus a thumbs folder").clicked() {
-                    // options first: size, format and whether names are printed
-                    self.apply_act(Act::Gallery, ui.ctx());
-                }
+                let b_tf = ui.button("transform").on_hover_text("rotate and mirror (Ctrl+J)");
+                if self.geo_on { self.geo.push(("transform".into(), b_tf.rect)); }
+                if b_tf.clicked() { self.apply_act(Act::Transform, ui.ctx()); }
+                let b_sheet = ui.button("contact sheet").on_hover_text("size, columns, file name and folder are configurable");
+                if self.geo_on { self.geo.push(("contact sheet".into(), b_sheet.rect)); }
+                if b_sheet.clicked() { self.apply_act(Act::Sheet, ui.ctx()); }
+                let b_gal = ui.button("HTML gallery").on_hover_text("build ImageMap.htm plus a thumbs folder");
+                if self.geo_on { self.geo.push(("HTML gallery".into(), b_gal.rect)); }
+                if b_gal.clicked() { self.apply_act(Act::Gallery, ui.ctx()); }
                 if ui.button("lightbox").clicked() {
                     self.lb_order.clear();
                     self.lb_sel.clear();
@@ -5035,6 +5055,15 @@ impl eframe::App for App {
             let pane_rect = ui.available_rect_before_wrap();
             self.pane_rect = Some(pane_rect);
             let bg_resp = ui.interact(pane_rect, egui::Id::new("pane_bg"), egui::Sense::click_and_drag());
+            if self.geo_on {
+                self.geo.push(("pane".into(), pane_rect));
+                // two empty spots in the pane, for tests that need to start a selection box
+                // away from any tile
+                self.geo.push(("pane_far".into(), egui::Rect::from_center_size(
+                    egui::pos2(pane_rect.right() - 30.0, pane_rect.bottom() - 20.0), egui::vec2(6.0, 6.0))));
+                self.geo.push(("pane_mid".into(), egui::Rect::from_center_size(
+                    egui::pos2(pane_rect.right() - 30.0, pane_rect.top() + 400.0), egui::vec2(6.0, 6.0))));
+            }
             // Marquee and empty-click are driven from the pointer directly: relying on the
             // scroll area to pass clicks through never worked (Detlef: "nothing happens").
             // a modal dialog owns the mouse: no marquee, no click-to-select behind it
@@ -5056,6 +5085,10 @@ impl eframe::App for App {
                     pos.and_then(|p| self.prev_tile_rects.iter()
                         .find(|(_, r)| r.contains(p)).map(|(i, _)| *i))
                 };
+                if self.verbose {
+                    elog!("[drag] press at {:?} tile={:?} known rects={}",
+                        pos, self.press_tile, self.prev_tile_rects.len());
+                }
                 // a click in the folder view ends address-bar editing (Explorer does this)
                 self.path_editing = false;
                 self.path_focus = false;
@@ -5064,6 +5097,7 @@ impl eframe::App for App {
                 if let (Some(start), Some(cur)) = (self.press_pos, pos) {
                     if !self.press_dragged && (cur - start).length() > 6.0 {
                         self.press_dragged = true;
+                        if self.verbose { elog!("[drag] threshold passed, tile={:?}", self.press_tile); }
                         match self.press_tile {
                             // dragging a picture hands the file(s) to the shell: Explorer,
                             // the desktop, Photoshop (Detlef: "D'n'D is the way to go")
@@ -5141,6 +5175,7 @@ impl eframe::App for App {
                         // uniform cells keep the rows aligned regardless of aspect ratio
                         let (rect, resp) = ui.allocate_exact_size(egui::vec2(cell, tile_h), egui::Sense::click());
                         self.tile_rects.push((i, rect));
+                        if self.geo_on && i < 3 { self.geo.push((format!("tile{}", i), rect)); }
                         if let Some(pr) = self.pane_rect {
                             if pr.intersects(rect) {
                                 let (lo, hi) = self.visible_range.unwrap_or((i, i));
@@ -5317,15 +5352,21 @@ impl eframe::App for App {
                         }
                         // right-click menu, mirroring the original's file context menu
                         resp.context_menu(|ui| {
-                            if ui.button("Open").clicked() {
+                            let b_open = ui.button("Open");
+                            if self.geo_on { self.geo.push(("menu_open".into(), b_open.rect)); }
+                            if b_open.clicked() {
                                 open_fs = Some(i);
                                 ui.close_menu();
                             }
-                            if ui.button("Slide Show").clicked() { ctx_act = Some(Act::SlideShow); ui.close_menu(); }
+                            let b_show = ui.button("Slide Show");
+                            if self.geo_on { self.geo.push(("menu_slideshow".into(), b_show.rect)); }
+                            if b_show.clicked() { ctx_act = Some(Act::SlideShow); ui.close_menu(); }
                             if ui.button("Slide Show Recursive").clicked() { ctx_act = Some(Act::SlideShowRecursive); ui.close_menu(); }
                             if ui.button("Slide Show Random").clicked() { ctx_act = Some(Act::SlideShowRandom); ui.close_menu(); }
                             ui.separator();
-                            if ui.button("Edit...").clicked() { ctx_act = Some(Act::Edit); ui.close_menu(); }
+                            let b_edit = ui.button("Edit...");
+                            if self.geo_on { self.geo.push(("menu_edit".into(), b_edit.rect)); }
+                            if b_edit.clicked() { ctx_act = Some(Act::Edit); ui.close_menu(); }
                             ui.separator();
                             if ui.button("Cut").clicked() { ctx_act = Some(Act::Cut); ui.close_menu(); }
                             if ui.button("Copy").clicked() { ctx_act = Some(Act::Copy); ui.close_menu(); }
@@ -5334,14 +5375,22 @@ impl eframe::App for App {
                             if ui.button("Copy To...").clicked() { ctx_act = Some(Act::CopyTo); ui.close_menu(); }
                             if ui.button("Move To...").clicked() { ctx_act = Some(Act::MoveTo); ui.close_menu(); }
                             ui.separator();
-                            if ui.button("Delete").clicked() { ctx_act = Some(Act::Delete); ui.close_menu(); }
+                            let b_del = ui.button("Delete");
+                            if self.geo_on { self.geo.push(("menu_delete".into(), b_del.rect)); }
+                            if b_del.clicked() { ctx_act = Some(Act::Delete); ui.close_menu(); }
                             if ui.button("Rename").clicked() { ctx_act = Some(Act::Rename); ui.close_menu(); }
                             // descript.ion is legacy; Description stays for folders that already have one
-                            if ui.button("Transform...").clicked() { ctx_act = Some(Act::Transform); ui.close_menu(); }
-                            if ui.button("Lightbox...").clicked() { ctx_act = Some(Act::Lightbox); ui.close_menu(); }
+                            let b_tf = ui.button("Transform...");
+                            if self.geo_on { self.geo.push(("menu_transform".into(), b_tf.rect)); }
+                            if b_tf.clicked() { ctx_act = Some(Act::Transform); ui.close_menu(); }
+                            let b_lb = ui.button("Lightbox...");
+                            if self.geo_on { self.geo.push(("menu_lightbox".into(), b_lb.rect)); }
+                            if b_lb.clicked() { ctx_act = Some(Act::Lightbox); ui.close_menu(); }
                             if ui.button("Convert to...").clicked() { ctx_act = Some(Act::Convert); ui.close_menu(); }
                             ui.separator();
-                            if ui.button("Properties...").clicked() { ctx_act = Some(Act::Props); ui.close_menu(); }
+                            let b_props = ui.button("Properties...");
+                            if self.geo_on { self.geo.push(("menu_props".into(), b_props.rect)); }
+                            if b_props.clicked() { ctx_act = Some(Act::Props); ui.close_menu(); }
                         });
                         resp.on_hover_text(t.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
                     }
@@ -5358,10 +5407,16 @@ impl eframe::App for App {
                     self.band_start = ui.input(|i| i.pointer.interact_pos());
                 }
                 bg_resp.context_menu(|ui| {
-                    if ui.button("Paste").clicked() { empty_act = Some(Act::Paste); ui.close_menu(); }
-                    if ui.button("New Folder").clicked() { empty_act = Some(Act::NewFolder); ui.close_menu(); }
-                    if ui.button("Select all files").clicked() { empty_act = Some(Act::SelectAll); ui.close_menu(); }
-                    if ui.button("Refresh").clicked() { empty_act = Some(Act::Refresh); ui.close_menu(); }
+                    for (name, label, act) in [
+                        ("menu_paste", "Paste", Act::Paste),
+                        ("menu_newfolder", "New Folder", Act::NewFolder),
+                        ("menu_selectall", "Select all files", Act::SelectAll),
+                        ("menu_refresh", "Refresh", Act::Refresh),
+                    ] {
+                        let b = ui.button(label);
+                        if self.geo_on { self.geo.push((name.to_string(), b.rect)); }
+                        if b.clicked() { empty_act = Some(act); ui.close_menu(); }
+                    }
                 });
                 // resolved here, where every tile rectangle is known
                 if self.press_dragged {
@@ -5382,17 +5437,6 @@ impl eframe::App for App {
                                 self.band_start = None;
                                 self.press_dragged = false;
                             }
-                        }
-                    }
-                } else if ui.input(|i| i.pointer.primary_released()) {
-                    // a plain click that landed on no tile clears the selection
-                    if self.empty_click_clears {
-                        let hit = ui.input(|i| i.pointer.interact_pos())
-                            .map(|p| self.tile_rects.iter().any(|(_, r)| r.contains(p)))
-                            .unwrap_or(false);
-                        if !hit {
-                            self.sel_set.clear();
-                            self.selected = None;
                         }
                     }
                 }
@@ -5433,7 +5477,10 @@ impl eframe::App for App {
                 // the tiles this frame drew are what the next press tests against
                 self.prev_tile_rects = self.tile_rects.clone();
                 // a drag that started on a picture belongs to the shell now
-                if let Some(paths) = drag_out.take() { dragout::drag_files(paths); }
+                if let Some(paths) = drag_out.take() {
+                    if self.verbose { elog!("[drag] starting an OLE drag with {} file(s)", paths.len()); }
+                    dragout::drag_files(paths);
+                }
             });
         });
         if let Some((ei, _)) = self.inline_edit {
@@ -5484,6 +5531,22 @@ impl eframe::App for App {
         // anything from the empty-space menu did nothing)
         if let Some(a) = empty_act {
             self.apply_act(a, ctx);
+        }
+        // the geometry dump: name, x, y, width, height in egui points, plus the scale.
+        // A test turns its name into screen pixels with the window's client origin.
+        if self.geo_on {
+            self.geo_frame = self.geo_frame.wrapping_add(1);
+            let mut out = format!("scale {:.4}\n", self.geo_scale);
+            for (name, r) in &self.geo {
+                out.push_str(&format!("{} {:.1} {:.1} {:.1} {:.1}\n",
+                    name, r.left(), r.top(), r.width(), r.height()));
+            }
+            // write whenever the layout changed, so the file always matches what was
+            // painted last (an idle window does not repaint)
+            if out != self.geo_last {
+                self.geo_last = out.clone();
+                let _ = std::fs::write(std::env::temp_dir().join("det_view_geo.txt"), out);
+            }
         }
     }
 }

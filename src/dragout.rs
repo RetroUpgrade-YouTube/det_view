@@ -67,10 +67,16 @@ static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 #[cfg(windows)]
 pub fn drag_files(paths: Vec<std::path::PathBuf>) {
     use std::sync::atomic::Ordering;
-    if paths.is_empty() || BUSY.swap(true, Ordering::SeqCst) { return; }
+    let log = |m: &str| { use std::io::Write; let _ = writeln!(std::io::stderr(), "[drag] {}", m); };
+    if paths.is_empty() { log("nothing to drag"); return; }
+    if BUSY.swap(true, Ordering::SeqCst) { log("a drag is already running"); return; }
     std::thread::spawn(move || {
-        unsafe { windows_sys::Win32::System::Ole::OleInitialize(std::ptr::null()) };
-        let _ = drag_blocking(&paths);
+        let hr = unsafe { windows_sys::Win32::System::Ole::OleInitialize(std::ptr::null()) };
+        log(&format!("thread ready, OleInitialize=0x{hr:08x}"));
+        match drag_blocking(&paths) {
+            Ok(()) => log("drag finished"),
+            Err(e) => log(&format!("drag failed: {e}")),
+        }
         BUSY.store(false, Ordering::SeqCst);
     });
 }
@@ -113,9 +119,11 @@ fn drag_blocking(paths: &[std::path::PathBuf]) -> Result<(), String> {
 
     let source = Box::into_raw(Box::new(DropSource { vtbl: &VTBL, refcount: 1 }));
     let mut effect: u32 = 0;
+    { use std::io::Write; let _ = writeln!(std::io::stderr(), "[drag] calling DoDragDrop with {} item(s)", pids.len()); }
     unsafe {
-        DoDragDrop(data, source as *mut core::ffi::c_void,
+        let hr = DoDragDrop(data, source as *mut core::ffi::c_void,
                    DROPEFFECT_COPY | DROPEFFECT_MOVE, &mut effect);
+        { use std::io::Write; let _ = writeln!(std::io::stderr(), "[drag] DoDragDrop returned 0x{hr:08x} effect={effect}"); }
         // the shell owns its data object for the duration of the drag; leaving its
         // reference in place avoids hand-rolling a Release through a raw vtable, which
         // is not worth the undefined behaviour for one drag at a time

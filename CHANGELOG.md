@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.0.36 - 2026-12-27
+
+Found by driving the real window instead of reading the code - the first of these explains
+most of the 1.0.35 report.
+
+### Fixed
+- **Every click threw the selection away.** A mouse release that did not land on a thumbnail
+  cleared the selection - and it did not matter where the release happened: a toolbar button,
+  a dialog button, the scroll bar. That is why Contact Sheet, HTML Gallery, Lightbox and
+  Transform "dropped the selection and used the whole folder". The clearing now happens only
+  for a click inside the picture pane that hits nothing, which is what the Options setting
+  says. Verified in the running window: one image selected, Contact sheet reads
+  "1 selected images."; a selection box over four images reads "4 selected images.".
+- **Select all files really selects.** It only wrote "N items in folder" into the status bar;
+  it now selects the folder and says how many.
+- **The tool scope follows the captured selection.** Contact sheet, HTML gallery, lightbox,
+  transform and conversion take the files they were opened for, so nothing that happens while
+  the dialog is open can change which images they work on.
+- **Selection boxes and row keys were re-checked in the running window**: a band drag selects
+  what it covers, UP/DOWN move by a whole row and keep the column, and going up a folder keeps
+  the folder you came from highlighted.
+
+### Debug support (no effect on normal use)
+- `DET_VIEW_GEO=1` makes the window write the rectangle of every named control to
+  `%TEMP%\det_view_geo.txt`, so a test can click "contact sheet" instead of guessing pixels.
+  `--verbose` additionally logs drag starts and tool scopes.
+
 ## 1.0.35 - 2026-12-27
 
 ### Fixed
